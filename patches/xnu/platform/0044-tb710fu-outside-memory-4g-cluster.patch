@@ -1,0 +1,83 @@
+Subject: [PATCH] tb710fu: select best <=4 GiB cluster in arm_vm_outside_init
+
+Origin-Commit: 728a1c1e5097479a9668bce5b0dcfae37ad6365c
+Upstream-Ref: UniXNU/UniXNU@0c1bac3d51a3009dca1708b15a5198f4b43d057a
+
+On split-bank SM8650 (Bank 0 at 0x80000000..0xFFFFFFFF, Bank 1 at
+0x880000000..0x9FFFFFFFF) with 16 KiB pages, DarwinBoot's kernel alignment
+leaves a tiny 64 KiB sliver [0x880000000, 0x880010000) below gPhysBase and
+emits it as the last entry in /chosen/darwinboot-memory-outside alongside
+the ~1,287 MiB of Bank 0 free runs [0x84A00000, 0xF3800000).
+
+arm_vm_outside_init() currently takes the global min/max across all entries
+and wipes arm_vm_outside_count = 0 whenever high - low > 4 GiB. That single
+64 KiB sliver stretches the span to 31.93 GiB and silently discards all
+1.26 GiB of Bank 0 RAM (dropping usable RAM from ~7.14 GiB to 5.88 GiB).
+
+When the combined span exceeds 4 GiB, select the twig-aligned <=4 GiB
+window that maximizes total usable bytes, compact arm_vm_outside_table[]
+to that window, and recompute low/high.
+
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -691,20 +691,59 @@
+ 	for (unsigned int i = 0; i < arm_vm_outside_count; i++) {
+ 		low = MIN(low, arm_vm_outside_table[i].base);
+ 		high = MAX(high, arm_vm_outside_table[i].end);
+ 	}
+ 	if (arm_vm_outside_count == 0) {
+ 		return;
+ 	}
+ 	low &= ~((pmap_paddr_t)ARM_TT_TWIG_OFFMASK);
+ 	high = (high + ARM_TT_TWIG_OFFMASK) & ~((pmap_paddr_t)ARM_TT_TWIG_OFFMASK);
+ 	if (high > gPhysBase) {
+ 		high = gPhysBase & ~((pmap_paddr_t)ARM_TT_TWIG_OFFMASK);
+ 	}
+ 	/* The aperture's addresses for the span come out of the kernel's address space: no more than 4 GiB of it. */
++	if (high > low && high - low > ((pmap_paddr_t)4 << 30)) {
++		const pmap_paddr_t max_span = (pmap_paddr_t)4 << 30;
++		const pmap_paddr_t max_high = gPhysBase & ~((pmap_paddr_t)ARM_TT_TWIG_OFFMASK);
++		pmap_paddr_t best_low = 0, best_high = 0;
++		uint64_t best_bytes = 0;
++		for (unsigned int a = 0; a < arm_vm_outside_count; a++) {
++			const pmap_paddr_t w_low = arm_vm_outside_table[a].base & ~((pmap_paddr_t)ARM_TT_TWIG_OFFMASK);
++			const pmap_paddr_t w_lim = (w_low + max_span > max_high) ? max_high : (w_low + max_span);
++			pmap_paddr_t c_high = w_low;
++			uint64_t bytes = 0;
++			for (unsigned int j = 0; j < arm_vm_outside_count; j++) {
++				const pmap_paddr_t jb = arm_vm_outside_table[j].base;
++				const pmap_paddr_t je = arm_vm_outside_table[j].end;
++				const pmap_paddr_t jh = (je + ARM_TT_TWIG_OFFMASK) & ~((pmap_paddr_t)ARM_TT_TWIG_OFFMASK);
++				if (jb >= w_low && jh <= w_lim) {
++					bytes += (uint64_t)(je - jb);
++					if (jh > c_high) {
++						c_high = jh;
++					}
++				}
++			}
++			if (bytes > best_bytes) {
++				best_bytes = bytes;
++				best_low = w_low;
++				best_high = c_high;
++			}
++		}
++		unsigned int kept = 0;
++		for (unsigned int j = 0; j < arm_vm_outside_count; j++) {
++			const pmap_paddr_t jb = arm_vm_outside_table[j].base;
++			const pmap_paddr_t jh = (arm_vm_outside_table[j].end + ARM_TT_TWIG_OFFMASK) & ~((pmap_paddr_t)ARM_TT_TWIG_OFFMASK);
++			if (best_bytes > 0 && jb >= best_low && jh <= best_high) {
++				arm_vm_outside_table[kept++] = arm_vm_outside_table[j];
++			}
++		}
++		arm_vm_outside_count = kept;
++		low = best_low;
++		high = best_high;
++	}
+ 	if (high <= low || high - low > ((pmap_paddr_t)4 << 30)) {
+ 		arm_vm_outside_count = 0;
+ 		return;
+ 	}
+ 	arm_vm_outside_base = low;
+ 	arm_vm_outside_end = high;
+ }

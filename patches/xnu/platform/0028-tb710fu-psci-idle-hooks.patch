@@ -9,7 +9,7 @@ arm64_platform_idle_resume_hook to re-wake GICR and ICC_SRE_EL1 before
 resuming scheduler execution.
 --- a/osfmk/arm64/cpu.c
 +++ b/osfmk/arm64/cpu.c
-@@ -101,6 +101,51 @@
+@@ -101,6 +101,54 @@
  #endif
  void (*arm64_platform_sleep_hook)(boolean_t boot_cpu) = NULL;
  unsigned int tb710fu_wake_ready;
@@ -50,7 +50,10 @@ resuming scheduler execution.
 +	if (cpu_data_ptr->rtclock_timer.deadline != EndOfAllTime) {
 +		int migrated = timer_queue_migrate(&cpu_data_ptr->rtclock_timer.queue,
 +		    &BootCpuData.rtclock_timer.queue);
-+		if (migrated < 0) {
++		/* timer_queue_migrate() returns 0 (not negative) without moving any
++		 * timers when this core's earliest deadline is earlier than CPU 0's.
++		 * Never wipe deadline/disarm the arch timer unless timers actually moved. */
++		if (migrated <= 0) {
 +			return FALSE;
 +		}
 +		cpu_data_ptr->rtclock_timer.deadline = EndOfAllTime;

@@ -1745,10 +1745,16 @@ void gpuInterruptHandler(void *cookie)
     }
 }
 
+static volatile uint32_t gGpuResetting = 0u;
+
 IOReturn gpuRestartHandler(void *, NativeAdrenoRing *ring, uint32_t completed)
 {
     if (ring != &gCpRing || !hfiHealthy() || __atomic_load_n(&gSmmuGlobalFault, __ATOMIC_ACQUIRE))
         return kIOReturnNotReady;
+    struct ResetGuard {
+        ResetGuard() { __atomic_store_n(&gGpuResetting, 1u, __ATOMIC_RELEASE); }
+        ~ResetGuard() { __atomic_store_n(&gGpuResetting, 0u, __ATOMIC_RELEASE); }
+    } resetGuard;
     auto &io = gGmuDevice.io;
     auto *ctx = NativeAdrenoGpuContextObject();
     uint32_t rb = 0;
@@ -1856,6 +1862,10 @@ void dcvsWorker(void *, wait_result_t)
     uint64_t idleSleepMs = (stockDvfs == 1u) ? 16u : 32u;
     for (;;) {
         tb710fu_governor_wait(static_cast<uint32_t>(idleSleepMs), prevTime);
+        if (__atomic_load_n(&gGpuResetting, __ATOMIC_ACQUIRE) != 0u) {
+            prevTime = mach_absolute_time();
+            continue;
+        }
         uint32_t ticks = 0;
         if (!hfiHealthy() || hfiCoreRead32(kBusyLo, ticks)) break;
         const uint64_t now = mach_absolute_time();

@@ -707,8 +707,12 @@ int run_backlight_op(BlOp op, uint32_t reqLevel)
     if (op == kOpProbe && found == 0u) result = -19;
     if (op != kOpProbe && op != kOpPanelLevel && acted == 0u) result = -5;
 
-    if (added) {
-        (void)tb710fu_qup1_vote_update(added, 0u);
+    /* Never unvote shared TB710FU_GCC_WRAP1_COMMON: SE4 touch and SE7 pogo
+     * share the same QUP1 wrapper clock bits without a refcount, and clearing
+     * them while SE4/SE7 perform GENI MMIO causes a synchronous AXI bus hang. */
+    const uint32_t unvote = added & ~TB710FU_GCC_WRAP1_COMMON;
+    if (unvote) {
+        (void)tb710fu_qup1_vote_update(unvote, 0u);
     }
     gBlVoteAfter = tb710fu_qup1_vote_update(0u, 0u);
     unmap_bl_region(wrapper);
