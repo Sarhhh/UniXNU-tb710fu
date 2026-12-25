@@ -141,7 +141,7 @@ jobs:
           ref: 0c1bac3d51a3009dca1708b15a5198f4b43d057a
           path: .work/UniXNU
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # actions/setup-python v7.1.0
         with:
           python-version: '3.13'
       - name: Check out DarwinBoot for the packed RAM disk module
@@ -216,7 +216,7 @@ jobs:
           ref: 0c1bac3d51a3009dca1708b15a5198f4b43d057a
           path: .work/UniXNU
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # actions/setup-python v7.1.0
         with:
           python-version: '3.13'
       - name: Check out DarwinBoot for the packed RAM disk module
@@ -307,7 +307,7 @@ jobs:
           git -C .work/UniXNU checkout "${UNIXNU_COMMIT}"
           git -C .work/UniXNU submodule update --init --depth 1
       - name: Cache GPU addon build intermediates
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # actions/cache v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # actions/cache v6.1.0
         with:
           path: |
             ~/Library/Caches/Homebrew

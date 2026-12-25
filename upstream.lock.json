@@ -18,8 +18,8 @@
   },
   "native_metal": {
     "repository": "UniXNU/NativeMetal",
-    "commit": "24d15979cf470f90b312c2c5db42f41a80638e0b",
-    "branch": "fix/ubwc-a740-uncompressed-byte-0x1f",
+    "commit": "7b8620cbd28a257d87d67d1ce3298dd4ad7f8911",
+    "branch": "main",
     "submodule_path": "external/NativeMetal"
   },
   "hardware_reference": {

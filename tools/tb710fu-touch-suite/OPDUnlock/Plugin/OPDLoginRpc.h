@@ -27,8 +27,12 @@ inline bool loginRpc(const char *path, const std::string &request, std::string &
     for (;;) {
         fd = socket(AF_UNIX, SOCK_STREAM, 0);
         if (fd < 0) return false;
+#ifdef SO_NOSIGPIPE
         const int one = 1;
         if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) || !setTimeout(SO_SNDTIMEO)) {
+#else
+        if (!setTimeout(SO_SNDTIMEO)) {
+#endif
             close(fd);
             return false;
         }
@@ -43,7 +47,11 @@ inline bool loginRpc(const char *path, const std::string &request, std::string &
     std::string line = request + "\n";
     size_t offset = 0;
     while (offset < line.size() && setTimeout(SO_SNDTIMEO)) {
+#ifdef MSG_NOSIGNAL
+        ssize_t n = send(fd, line.data() + offset, line.size() - offset, MSG_NOSIGNAL);
+#else
         ssize_t n = write(fd, line.data() + offset, line.size() - offset);
+#endif
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) break;
         offset += static_cast<size_t>(n);
