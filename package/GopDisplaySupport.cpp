@@ -480,8 +480,30 @@ struct TbDpuUbwcSlot {
     bool gpuWritten;
 };
 
+struct TbDpuUbwcRegEntry {
+    uint64_t linearFirstPa;
+    uint64_t compFirstPa;
+    uint64_t compMidPa;
+    uint64_t compLastPa;
+    void *compDesc;
+    uint64_t *compPages;
+    unsigned compPageCount;
+    uint32_t pixelOffset;
+    uint32_t pixelPitch;
+    uint32_t flagPitch;
+    uint32_t totalBytes;
+    uint32_t firstWriteFence;
+    uint32_t firstWriteRing;
+    uint64_t lastUsed;
+    bool valid;
+    bool gpuWritten;
+};
+
+constexpr unsigned kUbwcRegMax = 16;
 IOLock *gUbwcLock;
 TbDpuUbwcSlot gUbwcSlots[kUbwcSlots];
+TbDpuUbwcRegEntry gUbwcReg[kUbwcRegMax];
+uint64_t gUbwcRegClock = 0;
 volatile uint32_t gUbwcUnwrittenMask = 0u;
 int gUbwcMode = 2;              /* 0=off, 1/2=on (boot-arg dpu-ubwc or sysctl) */
 uint32_t gUbwcStaticCtrl = 0x40000000u; /* SM8650 DPU 10.0 UBWC 4.0 RGB: BIT(30) per Linux dpu_hw_sspp.c */
@@ -545,6 +567,7 @@ extern "C" void tb710fu_dpu_ubwc_init(void)
 extern "C" void tb710fu_dpu_ubwc_note_slot(unsigned slot, uint64_t linearFirstPa)
 {
     if (slot >= kUbwcSlots) return;
+    unsigned wantCount = 0;
     if (gUbwcLock) IOLockLock(gUbwcLock);
     TbDpuUbwcSlot &s = gUbwcSlots[slot];
     if (!linearFirstPa || s.linearFirstPa != linearFirstPa) {
@@ -553,7 +576,93 @@ extern "C" void tb710fu_dpu_ubwc_note_slot(unsigned slot, uint64_t linearFirstPa
         s.valid = (linearFirstPa != 0);
         __atomic_fetch_and(&gUbwcUnwrittenMask, ~(1u << slot), __ATOMIC_RELEASE);
     }
+    if (linearFirstPa && !s.paired && __atomic_load_n(&gUbwcMode, __ATOMIC_RELAXED) > 0) {
+        for (unsigned i = 0; i < kUbwcRegMax; ++i) {
+            if (gUbwcReg[i].valid && gUbwcReg[i].linearFirstPa == linearFirstPa &&
+                gUbwcReg[i].compPages && gUbwcReg[i].compPageCount) {
+                wantCount = gUbwcReg[i].compPageCount;
+                gUbwcReg[i].lastUsed = ++gUbwcRegClock;
+                break;
+            }
+        }
+    }
     if (gUbwcLock) IOLockUnlock(gUbwcLock);
+    if (!wantCount) return;
+
+    /* Re-pair a previously registered UBWC 4.0 companion after a DPU slot eviction
+     * (e.g. fullscreen game evicting WindowServer's swapchain slots). Without this,
+     * WindowServer keeps rendering into its UBWC companion while DPU scans the stale
+     * pre-promotion linear IOSurface. */
+    uint64_t *tmpPages = static_cast<uint64_t *>(IOMalloc(size_t(wantCount) * sizeof(uint64_t)));
+    if (!tmpPages) return;
+    TbDpuUbwcRegEntry snap{};
+    bool copied = false;
+    if (gUbwcLock) IOLockLock(gUbwcLock);
+    if (gUbwcSlots[slot].valid && gUbwcSlots[slot].linearFirstPa == linearFirstPa && !gUbwcSlots[slot].paired) {
+        for (unsigned i = 0; i < kUbwcRegMax; ++i) {
+            const TbDpuUbwcRegEntry &r = gUbwcReg[i];
+            if (r.valid && r.linearFirstPa == linearFirstPa && r.compPages && r.compPageCount == wantCount) {
+                memcpy(tmpPages, r.compPages, size_t(wantCount) * sizeof(uint64_t));
+                snap = r;
+                snap.compPages = nullptr;
+                copied = true;
+                break;
+            }
+        }
+    }
+    if (gUbwcLock) IOLockUnlock(gUbwcLock);
+    if (!copied) {
+        IOFree(tmpPages, size_t(wantCount) * sizeof(uint64_t));
+        return;
+    }
+
+    const uint32_t iova = native_ufs_dpu_map(4u + slot, tmpPages, wantCount);
+    IOFree(tmpPages, size_t(wantCount) * sizeof(uint64_t));
+    if (!iova) {
+        __atomic_fetch_add(&gUbwcStats[3], 1ull, __ATOMIC_RELAXED);
+        return;
+    }
+
+    bool restored = false;
+    if (gUbwcLock) IOLockLock(gUbwcLock);
+    if (gUbwcSlots[slot].valid && gUbwcSlots[slot].linearFirstPa == linearFirstPa) {
+        bool stillAlive = false;
+        for (unsigned i = 0; i < kUbwcRegMax; ++i) {
+            if (gUbwcReg[i].valid && gUbwcReg[i].linearFirstPa == linearFirstPa &&
+                gUbwcReg[i].compFirstPa == snap.compFirstPa) {
+                snap.gpuWritten = gUbwcReg[i].gpuWritten;
+                snap.firstWriteFence = gUbwcReg[i].firstWriteFence;
+                snap.firstWriteRing = gUbwcReg[i].firstWriteRing;
+                snap.compDesc = gUbwcReg[i].compDesc;
+                stillAlive = true;
+                break;
+            }
+        }
+        if (stillAlive) {
+            TbDpuUbwcSlot &dst = gUbwcSlots[slot];
+            dst.compFirstPa = snap.compFirstPa;
+            dst.compMidPa = snap.compMidPa;
+            dst.compLastPa = snap.compLastPa;
+            dst.compDesc = snap.compDesc;
+            dst.compIova = iova;
+            dst.pixelOffset = snap.pixelOffset;
+            dst.pixelPitch = snap.pixelPitch;
+            dst.flagPitch = snap.flagPitch;
+            dst.totalBytes = snap.totalBytes;
+            dst.firstWriteFence = snap.firstWriteFence;
+            dst.firstWriteRing = snap.firstWriteRing;
+            dst.gpuWritten = snap.gpuWritten;
+            dst.paired = true;
+            if (!dst.gpuWritten) {
+                __atomic_fetch_or(&gUbwcUnwrittenMask, 1u << slot, __ATOMIC_RELEASE);
+            } else {
+                __atomic_fetch_and(&gUbwcUnwrittenMask, ~(1u << slot), __ATOMIC_RELEASE);
+            }
+            restored = true;
+        }
+    }
+    if (gUbwcLock) IOLockUnlock(gUbwcLock);
+    if (restored) __atomic_fetch_add(&gUbwcStats[2], 1ull, __ATOMIC_RELAXED);
 }
 
 extern "C" bool tb710fu_dpu_has_direct_surface(uint64_t linearFirstPa)
@@ -567,6 +676,14 @@ extern "C" bool tb710fu_dpu_has_direct_surface(uint64_t linearFirstPa)
         if (gUbwcSlots[i].valid && gUbwcSlots[i].linearFirstPa == linearFirstPa) {
             found = true;
             break;
+        }
+    }
+    if (!found) {
+        for (unsigned i = 0; i < kUbwcRegMax; ++i) {
+            if (gUbwcReg[i].valid && gUbwcReg[i].linearFirstPa == linearFirstPa) {
+                found = true;
+                break;
+            }
         }
     }
     if (gUbwcLock) IOLockUnlock(gUbwcLock);
@@ -588,6 +705,18 @@ extern "C" int tb710fu_dpu_pair_ubwc_companion(uint64_t linearFirstPa, const uin
         __atomic_fetch_add(&gUbwcStats[3], 1ull, __ATOMIC_RELAXED);
         return -1;
     }
+    const uint64_t cFirst = compPages[0];
+    const uint64_t cMid = compPages[compPageCount / 2u];
+    const uint64_t cLast = compPages[compPageCount - 1u];
+
+    /* Persist companion page table so DPU slot eviction never loses the pairing. */
+    uint64_t *regPagesCopy = static_cast<uint64_t *>(IOMalloc(size_t(compPageCount) * sizeof(uint64_t)));
+    if (regPagesCopy) {
+        memcpy(regPagesCopy, compPages, size_t(compPageCount) * sizeof(uint64_t));
+    }
+    uint64_t *oldRegPages = nullptr;
+    unsigned oldRegCount = 0;
+
     if (gUbwcLock) IOLockLock(gUbwcLock);
     int found = -1;
     for (unsigned i = 0; i < kUbwcSlots; ++i) {
@@ -596,19 +725,64 @@ extern "C" int tb710fu_dpu_pair_ubwc_companion(uint64_t linearFirstPa, const uin
             break;
         }
     }
+    if (regPagesCopy) {
+        unsigned regIdx = kUbwcRegMax;
+        for (unsigned i = 0; i < kUbwcRegMax; ++i) {
+            if (gUbwcReg[i].valid && gUbwcReg[i].linearFirstPa == linearFirstPa) {
+                regIdx = i;
+                break;
+            }
+        }
+        if (regIdx == kUbwcRegMax) {
+            for (unsigned i = 0; i < kUbwcRegMax; ++i) {
+                if (!gUbwcReg[i].valid) {
+                    regIdx = i;
+                    break;
+                }
+            }
+        }
+        if (regIdx == kUbwcRegMax) {
+            regIdx = 0;
+            for (unsigned i = 1; i < kUbwcRegMax; ++i) {
+                if (gUbwcReg[i].lastUsed < gUbwcReg[regIdx].lastUsed) regIdx = i;
+            }
+        }
+        TbDpuUbwcRegEntry &re = gUbwcReg[regIdx];
+        const bool sameComp = re.valid && re.linearFirstPa == linearFirstPa &&
+                              re.compFirstPa == cFirst && re.compMidPa == cMid && re.compLastPa == cLast;
+        oldRegPages = re.compPages;
+        oldRegCount = re.compPageCount;
+        re.linearFirstPa = linearFirstPa;
+        re.compFirstPa = cFirst;
+        re.compMidPa = cMid;
+        re.compLastPa = cLast;
+        re.compPages = regPagesCopy;
+        re.compPageCount = compPageCount;
+        re.pixelOffset = pixelOffset;
+        re.pixelPitch = pixelPitch;
+        re.flagPitch = flagPitch;
+        re.totalBytes = totalBytes;
+        if (!sameComp) {
+            re.compDesc = nullptr;
+            re.firstWriteFence = 0;
+            re.firstWriteRing = 0;
+            re.gpuWritten = false;
+        }
+        re.lastUsed = ++gUbwcRegClock;
+        re.valid = true;
+    }
     if (found < 0) {
         if (gUbwcLock) IOLockUnlock(gUbwcLock);
+        if (oldRegPages && oldRegCount) IOFree(oldRegPages, size_t(oldRegCount) * sizeof(uint64_t));
         __atomic_fetch_add(&gUbwcStats[3], 1ull, __ATOMIC_RELAXED);
         return -1;
     }
     TbDpuUbwcSlot &s = gUbwcSlots[found];
-    const uint64_t cFirst = compPages[0];
-    const uint64_t cMid = compPages[compPageCount / 2u];
-    const uint64_t cLast = compPages[compPageCount - 1u];
     if (s.paired && s.compFirstPa == cFirst && s.compMidPa == cMid && s.compLastPa == cLast &&
         s.pixelOffset == pixelOffset && s.pixelPitch == pixelPitch &&
         s.flagPitch == flagPitch && s.totalBytes == totalBytes && s.compIova != 0) {
         if (gUbwcLock) IOLockUnlock(gUbwcLock);
+        if (oldRegPages && oldRegCount) IOFree(oldRegPages, size_t(oldRegCount) * sizeof(uint64_t));
         return 0;
     }
     /* Unpair temporarily while remapping companion slot 4 + found. */
@@ -619,6 +793,7 @@ extern "C" int tb710fu_dpu_pair_ubwc_companion(uint64_t linearFirstPa, const uin
     s.compIova = 0;
     __atomic_fetch_and(&gUbwcUnwrittenMask, ~(1u << unsigned(found)), __ATOMIC_RELEASE);
     if (gUbwcLock) IOLockUnlock(gUbwcLock);
+    if (oldRegPages && oldRegCount) IOFree(oldRegPages, size_t(oldRegCount) * sizeof(uint64_t));
 
     /* Ensure newly created UBWC4 companion pages have no dirty CPU cache lines
      * before DPU's non-cacheable SMMU reads them (kIOMapWriteCombineCache is
@@ -669,6 +844,9 @@ extern "C" void tb710fu_dpu_unpair_ubwc_companion(uint64_t compFirstPa)
 {
     if (!compFirstPa) return;
     unsigned cleared = 0;
+    uint64_t *freePages[kUbwcRegMax] = {};
+    unsigned freeCounts[kUbwcRegMax] = {};
+    unsigned freeN = 0;
     if (gUbwcLock) IOLockLock(gUbwcLock);
     for (unsigned i = 0; i < kUbwcSlots; ++i) {
         if (gUbwcSlots[i].paired && gUbwcSlots[i].compFirstPa == compFirstPa) {
@@ -683,7 +861,21 @@ extern "C" void tb710fu_dpu_unpair_ubwc_companion(uint64_t compFirstPa)
             ++cleared;
         }
     }
+    for (unsigned i = 0; i < kUbwcRegMax; ++i) {
+        if (gUbwcReg[i].valid && gUbwcReg[i].compFirstPa == compFirstPa) {
+            if (gUbwcReg[i].compPages && gUbwcReg[i].compPageCount) {
+                freePages[freeN] = gUbwcReg[i].compPages;
+                freeCounts[freeN] = gUbwcReg[i].compPageCount;
+                ++freeN;
+            }
+            gUbwcReg[i] = {};
+            ++cleared;
+        }
+    }
     if (gUbwcLock) IOLockUnlock(gUbwcLock);
+    for (unsigned i = 0; i < freeN; ++i) {
+        IOFree(freePages[i], size_t(freeCounts[i]) * sizeof(uint64_t));
+    }
     if (cleared) __atomic_fetch_add(&gUbwcStats[4], uint64_t(cleared), __ATOMIC_RELAXED);
 }
 
@@ -757,7 +949,6 @@ extern "C" bool native_adreno_note_ubwc_companion(uint64_t anchor_pa, void *comp
     const int rc = tb710fu_dpu_pair_ubwc_companion(anchor_pa, pages, static_cast<unsigned>(idx),
                                                    m0, m1, m2, bytes);
     IOFree(pages, totalPages * sizeof(uint64_t));
-    if (rc != 0) return false;
     if (gUbwcLock) IOLockLock(gUbwcLock);
     for (unsigned i = 0; i < kUbwcSlots; ++i) {
         if (gUbwcSlots[i].valid && gUbwcSlots[i].paired && gUbwcSlots[i].linearFirstPa == anchor_pa) {
@@ -765,14 +956,23 @@ extern "C" bool native_adreno_note_ubwc_companion(uint64_t anchor_pa, void *comp
             break;
         }
     }
+    for (unsigned i = 0; i < kUbwcRegMax; ++i) {
+        if (gUbwcReg[i].valid && gUbwcReg[i].linearFirstPa == anchor_pa) {
+            gUbwcReg[i].compDesc = companion_desc;
+            break;
+        }
+    }
     if (gUbwcLock) IOLockUnlock(gUbwcLock);
-    return true;
+    return rc == 0;
 }
 
 extern "C" void native_adreno_clear_ubwc_by_companion(void *companion_desc)
 {
     if (!companion_desc) return;
     unsigned cleared = 0;
+    uint64_t *freePages[kUbwcRegMax] = {};
+    unsigned freeCounts[kUbwcRegMax] = {};
+    unsigned freeN = 0;
     if (gUbwcLock) IOLockLock(gUbwcLock);
     for (unsigned i = 0; i < kUbwcSlots; ++i) {
         if (gUbwcSlots[i].paired && gUbwcSlots[i].compDesc == companion_desc) {
@@ -787,7 +987,21 @@ extern "C" void native_adreno_clear_ubwc_by_companion(void *companion_desc)
             ++cleared;
         }
     }
+    for (unsigned i = 0; i < kUbwcRegMax; ++i) {
+        if (gUbwcReg[i].valid && gUbwcReg[i].compDesc == companion_desc) {
+            if (gUbwcReg[i].compPages && gUbwcReg[i].compPageCount) {
+                freePages[freeN] = gUbwcReg[i].compPages;
+                freeCounts[freeN] = gUbwcReg[i].compPageCount;
+                ++freeN;
+            }
+            gUbwcReg[i] = {};
+            ++cleared;
+        }
+    }
     if (gUbwcLock) IOLockUnlock(gUbwcLock);
+    for (unsigned i = 0; i < freeN; ++i) {
+        IOFree(freePages[i], size_t(freeCounts[i]) * sizeof(uint64_t));
+    }
     if (cleared) __atomic_fetch_add(&gUbwcStats[4], uint64_t(cleared), __ATOMIC_RELAXED);
 }
 
@@ -800,6 +1014,13 @@ extern "C" void tb710fu_dpu_ubwc_note_gpu_write(uint64_t compFirstPa, uint32_t f
         if (s.valid && s.paired && !s.gpuWritten && s.compFirstPa == compFirstPa && s.firstWriteFence == 0) {
             s.firstWriteFence = fence;
             s.firstWriteRing = (ring < 2u) ? ring : 0u;
+        }
+    }
+    for (unsigned i = 0; i < kUbwcRegMax; ++i) {
+        TbDpuUbwcRegEntry &r = gUbwcReg[i];
+        if (r.valid && !r.gpuWritten && r.compFirstPa == compFirstPa && r.firstWriteFence == 0) {
+            r.firstWriteFence = fence;
+            r.firstWriteRing = (ring < 2u) ? ring : 0u;
         }
     }
     if (gUbwcLock) IOLockUnlock(gUbwcLock);
@@ -821,6 +1042,11 @@ extern "C" void tb710fu_dpu_ubwc_try_mark_written(unsigned slot, uint64_t compFi
         if (int32_t(refDone - s.firstWriteFence) >= 0) {
             s.gpuWritten = true;
             __atomic_fetch_and(&gUbwcUnwrittenMask, ~(1u << slot), __ATOMIC_RELEASE);
+            for (unsigned i = 0; i < kUbwcRegMax; ++i) {
+                if (gUbwcReg[i].valid && gUbwcReg[i].compFirstPa == compFirstPa) {
+                    gUbwcReg[i].gpuWritten = true;
+                }
+            }
         }
     }
     if (gUbwcLock) IOLockUnlock(gUbwcLock);

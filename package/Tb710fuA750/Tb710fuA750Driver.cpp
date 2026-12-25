@@ -88,6 +88,8 @@ extern volatile uint32_t native_adreno_table_switches[8];
 extern volatile uint32_t native_adreno_cp_check[6];
 extern volatile uint32_t native_adreno_bo_memory[8];
 extern volatile uint32_t native_adreno_import_memory[4];
+extern volatile uint32_t native_adreno_bo_owners[24][4];
+extern volatile uint32_t native_adreno_import_owners[24][4];
 extern volatile uint32_t native_adreno_job_time[8];
 extern volatile uint64_t native_adreno_long_jobs[8][8];
 extern volatile uint32_t native_adreno_fence_wait[8];
@@ -2279,6 +2281,16 @@ extern "C" void tb710fu_a750_report(void)
            native_adreno_metal_diag.opener[0], native_adreno_metal_diag.opener[1], native_adreno_metal_diag.opener[2],
            native_adreno_metal_diag.starter[0], native_adreno_metal_diag.starter[1], native_adreno_metal_diag.starter[2],
            native_adreno_metal_diag.name_reader, native_adreno_metal_diag.report);
+    for (unsigned i = 0; i < 6u; ++i) {
+        const uint32_t bpid = native_adreno_bo_owners[i][0];
+        const uint32_t bkib = native_adreno_bo_owners[i][1];
+        const uint32_t ipid = native_adreno_import_owners[i][0];
+        const uint32_t ikib = native_adreno_import_owners[i][1];
+        if (!bpid && !ipid) break;
+        printf("TB710FU A750: mem[%u] bo_pid=%u(%uKiB/%u) imp_pid=%u(%uKiB/%u)\n",
+               i, bpid, bkib, native_adreno_bo_owners[i][2],
+               ipid, ikib, native_adreno_import_owners[i][2]);
+    }
     printf("TB710FU A750: llcc gfx=%u(v=%08x b=%u r=%04x/%08x) htw=%u dcvs state=%u lvl=%u mhz=%u peak=%u busy=%u%% temp=%d.%dC bcl=%u\n",
            gLlccGfx.stage, gLlccGfx.version, gLlccGfx.banks, gLlccGfx.route[0], gLlccGfx.route[1], gLlccHtw.stage,
            gDcvsState, native_gpu_dcvs[1],
