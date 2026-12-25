@@ -29,3 +29,4 @@
 0039-tb710fu-edge-prime-rebalance.patch
 0040-tb710fu-vm-pressure-and-16k-compactor.patch
 0041-tb710fu-desktop-reaper-and-16k-idle-comp.patch
+0042-tb710fu-shared-region-nest-default-auth.patch
