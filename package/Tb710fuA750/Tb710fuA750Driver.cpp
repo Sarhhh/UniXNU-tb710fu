@@ -2281,15 +2281,41 @@ extern "C" void tb710fu_a750_report(void)
            native_adreno_metal_diag.opener[0], native_adreno_metal_diag.opener[1], native_adreno_metal_diag.opener[2],
            native_adreno_metal_diag.starter[0], native_adreno_metal_diag.starter[1], native_adreno_metal_diag.starter[2],
            native_adreno_metal_diag.name_reader, native_adreno_metal_diag.report);
+    uint32_t boTop[6][3] = {};
+    uint32_t impTop[6][3] = {};
+    for (unsigned r = 0; r < 24u; ++r) {
+        const uint32_t bpid = native_adreno_bo_owners[r][0];
+        const uint32_t bkib = native_adreno_bo_owners[r][1];
+        const uint32_t bcnt = native_adreno_bo_owners[r][2];
+        if (bpid && bcnt && bkib > boTop[5][1]) {
+            unsigned pos = 5u;
+            while (pos > 0u && bkib > boTop[pos - 1u][1]) {
+                boTop[pos][0] = boTop[pos - 1u][0];
+                boTop[pos][1] = boTop[pos - 1u][1];
+                boTop[pos][2] = boTop[pos - 1u][2];
+                --pos;
+            }
+            boTop[pos][0] = bpid; boTop[pos][1] = bkib; boTop[pos][2] = bcnt;
+        }
+        const uint32_t ipid = native_adreno_import_owners[r][0];
+        const uint32_t ikib = native_adreno_import_owners[r][1];
+        const uint32_t icnt = native_adreno_import_owners[r][2];
+        if (ipid && icnt && ikib > impTop[5][1]) {
+            unsigned pos = 5u;
+            while (pos > 0u && ikib > impTop[pos - 1u][1]) {
+                impTop[pos][0] = impTop[pos - 1u][0];
+                impTop[pos][1] = impTop[pos - 1u][1];
+                impTop[pos][2] = impTop[pos - 1u][2];
+                --pos;
+            }
+            impTop[pos][0] = ipid; impTop[pos][1] = ikib; impTop[pos][2] = icnt;
+        }
+    }
     for (unsigned i = 0; i < 6u; ++i) {
-        const uint32_t bpid = native_adreno_bo_owners[i][0];
-        const uint32_t bkib = native_adreno_bo_owners[i][1];
-        const uint32_t ipid = native_adreno_import_owners[i][0];
-        const uint32_t ikib = native_adreno_import_owners[i][1];
-        if (!bpid && !ipid) break;
+        if (!boTop[i][0] && !impTop[i][0]) break;
         printf("TB710FU A750: mem[%u] bo_pid=%u(%uKiB/%u) imp_pid=%u(%uKiB/%u)\n",
-               i, bpid, bkib, native_adreno_bo_owners[i][2],
-               ipid, ikib, native_adreno_import_owners[i][2]);
+               i, boTop[i][0], boTop[i][1], boTop[i][2],
+               impTop[i][0], impTop[i][1], impTop[i][2]);
     }
     printf("TB710FU A750: llcc gfx=%u(v=%08x b=%u r=%04x/%08x) htw=%u dcvs state=%u lvl=%u mhz=%u peak=%u busy=%u%% temp=%d.%dC bcl=%u\n",
            gLlccGfx.stage, gLlccGfx.version, gLlccGfx.banks, gLlccGfx.route[0], gLlccGfx.route[1], gLlccHtw.stage,

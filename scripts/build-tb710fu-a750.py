@@ -430,6 +430,22 @@ def main() -> None:
        '    unsigned int totalBytes);\n'
        'extern "C" void tb710fu_dpu_unpair_ubwc_companion(unsigned long long compFirstPa);\n')
 
+    gen_memory = make_compile_view(
+        out, adreno / 'NativeAdrenoMemory.cpp',
+        {
+            'bool NativeAdrenoMemory::memoryPressure() {return pressure;}\n':
+                'bool NativeAdrenoMemory::memoryPressure()\n'
+                '{\n'
+                '    if (pressure) return true;\n'
+                '    const uint64_t totalGpuBytes = systemBytes + (static_cast<uint64_t>(native_adreno_import_memory[1]) << 10);\n'
+                '    if (totalGpuBytes >= (1024ULL << 20)) return true;\n'
+                '    if (&memorystatus_vm_pressure_level &&\n'
+                '        __atomic_load_n(&memorystatus_vm_pressure_level, __ATOMIC_RELAXED) >= 2u) return true;\n'
+                '    return false;\n'
+                '}\n',
+        },
+        'extern "C" unsigned int memorystatus_vm_pressure_level __attribute__((weak_import));\n')
+
     cpp_sources = [
         adreno / 'NativeAdrenoSha256.cpp',
         adreno / 'NativeAdrenoCpInit.cpp',
@@ -437,7 +453,7 @@ def main() -> None:
         adreno / 'NativeAdrenoPreempt.cpp',
         adreno / 'NativeAdrenoPwrup.cpp',
         adreno / 'NativeAdrenoCpu.cpp',
-        adreno / 'NativeAdrenoMemory.cpp',
+        gen_memory,
         adreno / 'NativeAdrenoPool.cpp',
         adreno / 'NativeAdrenoSmmuMemory.cpp',
         adreno / 'NativeAdrenoSmmuContext.cpp',
