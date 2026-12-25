@@ -25,7 +25,7 @@
 > Stage note: `pl326`–`pl343b` hardware-verified on macOS 27.3 (`99085562-BA3D-3F1C-84CA-97818753701C`); earlier `pl319`–`pl325l` items remain pending formal MCPE/cold-boot sign-off unless noted.
 
 - **Memory Reclamation, 12 GiB Compat & Hang/Sleep Fixes (`pl339`–`pl343b`, Hardware-Verified)**:
-  - Low-bank `outside` RAM adoption (`0044`): filtered `0x880000000` 64 KiB alignment sliver and fixed 16K `ROUND_L1` VA underflow (`ARM_TT_TWIG_OFFMASK`), jumping usable RAM **`5.885 → 7.142 GiB`** (`+1,287 MiB`; `unixnu-tb710uefi@c02eb89` adds `+288 MiB` Bank 0 for **~7.43 GiB** 8G / **~11.1 GiB** 12G).
+  - Low-bank `outside` RAM adoption (`0044`): filtered `0x880000000` 64 KiB alignment sliver and fixed 16K `ROUND_L1` VA underflow (`ARM_TT_TWIG_OFFMASK`), jumping usable RAM **`5.885 → 7.142 GiB`** (`+1,287 MiB`; `unixnu-tb710uefi@d4a545c` holds the matching 48-row 8G / 12G builds).
   - Wired-aware VM pressure & 16K compactor (`0040`–`0043`): 16K compactor frag threshold `3/8` (`1.81M → 2.6k`), default shared-region AUTH nesting (`vm.user_pte_pages` `155 → 44 MiB`), `<=8 GiB` adaptive wire/vnode/kdebug caps (preserving full 12 GiB limits), GPU pressure watermark, and UBWC4 16-entry companion slot persistence (`GopDisplaySupport.cpp`).
   - Hard-hang & sleep-death fixes: `0028` PSCI idle timer-migration (`migrated <= 0` guard preventing orphaned timers on screen-off), `Tb710fuBacklightPm.cpp` QUP1 `WRAP1_COMMON` unvote race fix, and `Tb710fuA750Driver.cpp` `gGpuResetting` DCVS/reset guard.
 
