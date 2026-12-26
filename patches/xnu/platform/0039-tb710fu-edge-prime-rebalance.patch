@@ -64,11 +64,19 @@ index 5c8b3d1..e4f5a6b 100644
  		return true;
  	}
  
-@@ -5904,4 +5912,47 @@ sched_edge_balance(__unused processor_t idle_processor, processor_set_t idle_pse
+@@ -5904,4 +5912,56 @@ sched_edge_balance(__unused processor_t idle_processor, processor_set_t idle_pse
  		pset_unlock(candidate_pset);
  	}
 +	pset_id_t prime_pset = os_atomic_load(&sched_edge_default_prime_pset_id, relaxed);
 +	if (prime_pset != PSET_ID_INVALID && idle_pset->pset_id == prime_pset) {
++		/* Rate-limit prime rebalance IPIs to <= 1 per 2 ms (48000 ticks @ 24 MHz)
++		 * so short idle transitions never trigger an IPI storm. */
++		static _Atomic uint64_t last_prime_rebal_abs = 0;
++		uint64_t now_abs = mach_absolute_time();
++		uint64_t prev_abs = os_atomic_load(&last_prime_rebal_abs, relaxed);
++		if (now_abs - prev_abs < 48000ULL) {
++			return false;
++		}
 +		sched_pset_iterate_state_t pstate = SCHED_PSET_ITERATE_STATE_INIT;
 +		while (sched_iterate_psets_ordered(idle_pset, &idle_pset->spill_search_order[PERMISSIVE_MIGRATION_BUCKET],
 +		    idle_pset->native_psets[0], &pstate)) {
@@ -103,6 +111,7 @@ index 5c8b3d1..e4f5a6b 100644
 +				sched_ipi_type_t ipi_type = sched_ipi_action(target_cpu, NULL, SCHED_IPI_EVENT_REBALANCE);
 +				pset_unlock(candidate_pset);
 +				if (ipi_type != SCHED_IPI_NONE) {
++					os_atomic_store(&last_prime_rebal_abs, now_abs, relaxed);
 +					sched_ipi_perform(target_cpu, ipi_type);
 +				}
 +				return false;
@@ -112,7 +121,7 @@ index 5c8b3d1..e4f5a6b 100644
 +	}
  	return false;
  }
-@@ -6159,6 +6210,18 @@ sched_edge_migrate_candidate(processor_set_t _Nullable preferred_pset, thread_t
+@@ -6159,6 +6219,18 @@ sched_edge_migrate_candidate(processor_set_t _Nullable preferred_pset, thread_t
  		goto migrate_candidate_available_check;
  	}
  
