@@ -443,8 +443,23 @@ def main() -> None:
                 '        __atomic_load_n(&memorystatus_vm_pressure_level, __ATOMIC_RELAXED) >= 2u) return true;\n'
                 '    return false;\n'
                 '}\n',
+            '    imported_=importRange(address,bytes,kIODirectionInOut,task);\n':
+                '    const bool isSurfaceIdImport=((address & 0xFFFF000000000000ULL)==0x5349000000000000ULL);\n'
+                '    if(isSurfaceIdImport) {\n'
+                '        const uint32_t sid=static_cast<uint32_t>((address>>12)&0xFFFFFFFFULL);\n'
+                '        imported_=(sid && &tb710fu_lookup_iosurface_descriptor)\n'
+                '            ? tb710fu_lookup_iosurface_descriptor(sid,task) : nullptr;\n'
+                '    } else {\n'
+                '        imported_=importRange(address,bytes,kIODirectionInOut,task);\n'
+                '    }\n',
+            '    status=imported_->prepare();\n    if(status==kNativeAdrenoProtectionFailure) {\n':
+                '    status=imported_->prepare();\n    if(!isSurfaceIdImport && status==kNativeAdrenoProtectionFailure) {\n',
+            '    if(imported_->getLength()!=bytes)goto failed;\n':
+                '    if(isSurfaceIdImport ? (imported_->getLength()<bytes) : (imported_->getLength()!=bytes))goto failed;\n',
         },
-        'extern "C" unsigned int memorystatus_vm_pressure_level __attribute__((weak_import));\n')
+        'extern "C" unsigned int memorystatus_vm_pressure_level __attribute__((weak_import));\n'
+        'class IOMemoryDescriptor;\n'
+        'extern "C" IOMemoryDescriptor *tb710fu_lookup_iosurface_descriptor(unsigned int surface_id, void *task) __attribute__((weak_import));\n')
 
     cpp_sources = [
         adreno / 'NativeAdrenoSha256.cpp',

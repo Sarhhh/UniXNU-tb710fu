@@ -69,14 +69,14 @@ HOST_C_CPP_TESTS: list[tuple[str, str, list[str], list[str], list[str]]] = [
         "tb710fu_opd_touch",
         "c++",
         ["tests/tb710fu_opd_touch.cpp"],
-        ["tools/tb710fu-touch-suite/OPDTouchControl"],
+        ["tools/tb710fu-touch-suite/OPDTouchControl", "package/Tb710fuInput"],
         ["-std=c++17"],
     ),
     (
         "tb710fu_opd_login_rpc",
         "c++",
         ["tests/tb710fu_opd_login_rpc.cpp"],
-        ["tools/tb710fu-touch-suite/OPDUnlock/Plugin"],
+        ["tools/tb710fu-touch-suite/OPDUnlock/Plugin", "tools/tb710fu-touch-suite/OPDUnlock"],
         ["-std=c++17", "-pthread"],
     ),
     (
@@ -99,7 +99,7 @@ HOST_C_CPP_TESTS: list[tuple[str, str, list[str], list[str], list[str]]] = [
             "package/Tb710fuA750/Tb710fuAddon.c",
         ],
         ["package/Tb710fuA750"],
-        ["-std=c11", "-Wall", "-Wextra", "-Werror"],
+        ["-std=c11", "-Wall", "-Wextra", "-Werror", "-DTB710FU_ADDON_HOST_TEST"],
     ),
     (
         "tb710fu_battmgr",
