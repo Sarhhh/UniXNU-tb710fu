@@ -811,7 +811,8 @@ void perfctlCsw(perfcontrol_event, uint32_t cpu_id, uint64_t timestamp, uint32_t
         const uint64_t wiEnd = __atomic_load_n(&gWiActiveEnd, __ATOMIC_RELAXED);
         const bool wiActive = (wiEnd != 0u && timestamp < wiEnd);
         want = __atomic_load_n(wiActive ? &gPerfWiLevel[d] : &gPerfUiLevel[d], __ATOMIC_RELAXED);
-    } else if (cls == PERFCONTROL_CLASS_USER_INITIATED) {
+    } else if (cls == PERFCONTROL_CLASS_USER_INITIATED ||
+               cls == PERFCONTROL_CLASS_NONUI) {
         want = __atomic_load_n(&gPerfInLevel[d], __ATOMIC_RELAXED);
     } else {
         return;
@@ -834,7 +835,6 @@ void perfctlCsw(perfcontrol_event, uint32_t cpu_id, uint64_t timestamp, uint32_t
                     wr32Relaxed(w.va, kRegPerfState + c * 4, level);
                 }
             }
-            __asm__ volatile("dsb sy" ::: "memory");
             __atomic_store_n(&w.voted, static_cast<int>(level), __ATOMIC_RELAXED);
             __atomic_store_n(&w.votedKHz, l.khz[want], __ATOMIC_RELAXED);
             __atomic_fetch_add(&gPerfFastUps[d], 1u, __ATOMIC_RELAXED);

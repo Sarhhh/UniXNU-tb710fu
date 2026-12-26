@@ -167,18 +167,24 @@ struct SubmitWindow {
     }
 };
 
-// Count consecutive busy samples in the same performance domain. A short
-// migrating background task must not unlock maximum L3 / DDR bandwidth.
+// Count consecutive busy samples across any performance domain (d1..d3) so a
+// genuine 1T compute workload that briefly migrates between X4 and A720 still
+// unlocks full L3 / DDR bandwidth, while 1-3 tick background spikes stay capped.
 struct SustainedLoad {
     unsigned ticks[4];
+    unsigned anyPTicks;
     bool update(const uint64_t busy[4]) {
         bool hot = false;
+        uint64_t maxP = 0;
         for (unsigned d = 1; d < 4; ++d) {
+            if (busy[d] > maxP) maxP = busy[d];
             if (busy[d] < 800) ticks[d] = 0;
-            else if (ticks[d] < 6) ++ticks[d];
-            hot |= ticks[d] == 6;
+            else if (ticks[d] < 4) ++ticks[d];
+            hot |= ticks[d] == 4;
         }
-        return hot;
+        if (maxP < 800) anyPTicks = 0;
+        else if (anyPTicks < 4) ++anyPTicks;
+        return hot || anyPTicks == 4;
     }
 };
 } // namespace TbPower
