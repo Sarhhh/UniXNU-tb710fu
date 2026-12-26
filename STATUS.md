@@ -1,7 +1,7 @@
 # TB710FU Clean-Room Status
 
 > Authoritative compact status (hard limit: <= 80 lines; enforced by `.githooks/pre-commit`).
-> `main` holds the hardware-verified `pl298` baseline; `dev` is ahead with `pl319`–`pl343b` and clean-room governance updates.
+> `main` holds the hardware-verified `pl298` baseline; `dev` is ahead with `pl319`–`pl355` and clean-room governance updates.
 
 ## Hardware-Verified Subsystems (`pl298` Baseline, 2026-12-22)
 
@@ -20,9 +20,14 @@
 - **Wi-Fi 7 & Bluetooth (WCN7850, PR #14 + #16 + #38)**: `wifi=5` native `IO80211Controller` + `unixnu-wpa_supplicant` (CN 5 GHz + ch157, SAE/OWE/802.11r, cold-boot `airportd` auto-join `sta=6`, 0% loss); `bt=4` 3 Mbaud UART + QCA IBS + VSC shim.
 - **Platform Standby & Core Platform**: Internal UFS APFS root + persistent Data + `/` capacity forwarding (`0024`), NT36532 SPI touch, dual SY7758 backlight, ADSP GLINK battery/`AppleSMC`, `platform-sleep=1` single-press Power/Hall wake, App Store/FairPlay, PlayCover.
 
-## In-Tree `dev` Additions (`pl319`–`pl343b`, Updated 2026-12-25)
+## In-Tree `dev` Additions (`pl319`–`pl355`, Updated 2026-12-27)
 
-> Stage note: `pl326`–`pl343b` hardware-verified on macOS 27.3 (`99085562-BA3D-3F1C-84CA-97818753701C`); earlier `pl319`–`pl325l` items remain pending formal MCPE/cold-boot sign-off unless noted.
+> Stage note: `pl326`–`pl355` hardware-verified on macOS 27.3 (latest `pl355`: `C733A198-2116-3869-AE4D-5B2C6B4ACE9F`); `pl355` live physical sleep/wake `DCS 0x28/0x29` press-cycle and earlier `pl319`–`pl325l` items remain pending final sign-off.
+
+- **SoC Scheduling, Idle Power & Deep Standby (`pl344c`–`pl355`, Hardware-Verified)**:
+  - Linux-EAS-style all-P-busy `P→E` overflow gating (`0046`), 2 ms prime rebalance IPI rate-limit (`0039`), 2-tick `SustainedLoad` L3 (2035 MHz) / DDR lvl 9 unlock, and default A720 turbo OPP + EPSS `hw_mhz` telemetry: `CPU_1T = 186.02`, `CPU_6T = 1006.41 Miter/s`, `5T = 2.894 GHz`, `MEM_LAT 2M / 64M = 4.99 / 124.06 ns`.
+  - Adaptive PSCI `CPU_SUSPEND` idle (`armcpu-psci-idle=2`, `pd=24..29, err=0`) gated by `sheng_sched_has_active_gpu_render()`, `perfctlCsw` idle 35% knee gate (`d2(X4)` idle `2564 → 1766 MHz`, net bright-screen idle `-1.5 W`), `231 MHz` Performance idle GPU floor, 120 Hz touch drag cap + 4 Hz dark-panel touch backoff, 10 Hz sleep wake poll, Dual-DSI `DCS 0x28/0x29` + VBlank mask during sleep, and `org.unixnu.audiomxd-guard` stopping pre-login `audiomxd`+`configd` 119% CPU spin.
+  - Boot reliability: kernel-native `ShengUfs` LUN4 `boot_b` `0x7F` auto-mark (`0019` + `org.unixnu.boot-successful`) and removal of `serial=3 debug=0x14e`.
 
 - **Memory Reclamation, 12 GiB Compat & Hang/Sleep Fixes (`pl339`–`pl343b`, Hardware-Verified)**:
   - Low-bank `outside` RAM adoption (`0044`): filtered `0x880000000` 64 KiB alignment sliver and fixed 16K `ROUND_L1` VA underflow (`ARM_TT_TWIG_OFFMASK`), jumping usable RAM **`5.885 → 7.142 GiB`** (`+1,287 MiB`; `unixnu-tb710uefi@d4a545c` holds the matching 48-row 8G / 12G builds).

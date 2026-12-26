@@ -33,3 +33,4 @@
 0043-tb710fu-8gb-wired-budget.patch
 0044-tb710fu-outside-memory-4g-cluster.patch
 0045-tb710fu-csops-entitlements-teamid.patch
+0046-tb710fu-edge-no-premature-ecore-spill.patch

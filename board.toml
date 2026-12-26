@@ -97,8 +97,6 @@ size_mib = 86
 # Canonical macOS 27.3 Desktop boot-args (single source of truth; tools/tb710fu_bootargs.py
 # reads this list so packaging never drops battery, GPU DVFS, 60 Hz vsync, touch, or panic guards).
 kernel_args = [
-  "serial=3",
-  "debug=0x14e",
   "kt_fixed_zones=120",
   "-no_slto_panic",
   "use_contiguous_hint=0",

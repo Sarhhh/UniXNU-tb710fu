@@ -18,7 +18,7 @@ struct Policy {
 constexpr Policy policies[] = {
     {{1459200, 1920000, 2169600, 1920000}, 1344000, 6, 300, 16, 16},
     {{ 998400, 1344000, 1555200, 1344000},  960000, 4, 120, 40, 16},
-    {{1459200, 2112000, 2419200, 2112000}, 1536000, 7, 400,  8,  8},
+    {{1459200, 2112000, 2419200, 2112000}, 1536000, 7, 400, 24, 24},
 };
 constexpr unsigned saverCapKHz[] = {1689600, 2112000, 2419200, 2112000};
 
@@ -57,8 +57,8 @@ constexpr ThermalPolicy thermalPolicies[] = {
     {840, 910, 860, 935, 6u, 4u, 880, 920},
     // Saver (1): cooler envelope for lower skin temp & battery preservation
     {780, 860, 810, 935, 4u, 3u, 820, 870},
-    // Performance (2): sustained high-FPS gaming envelope (verified pl287 MCPE)
-    {850, 925, 885, 935, 6u, 5u, 890, 930},
+    // Performance (2): sustained high-FPS gaming envelope with smoother 87..93 C taper
+    {870, 930, 895, 940, 8u, 6u, 900, 940},
 };
 
 constexpr const ThermalPolicy &thermalPolicy(int mode) {
@@ -112,7 +112,7 @@ struct GpuTiming {
 constexpr GpuTiming gpuTiming(int mode, bool screenOn, bool extended, bool cooling) {
     constexpr uint64_t ms = 1000000ull;
     if (mode == Performance && screenOn && extended && !cooling) {
-        return {3u, 500 * ms, 250 * ms, 350 * ms, 350 * ms, 450 * ms, 250 * ms, 450 * ms};
+        return {1u, 500 * ms, 250 * ms, 350 * ms, 350 * ms, 450 * ms, 250 * ms, 450 * ms};
     }
     return {1u, (mode == Saver ? 100 : 200) * ms, 180 * ms, (mode == Saver ? 100 : 220) * ms,
             150 * ms, 400 * ms, 120 * ms, 180 * ms};
@@ -167,18 +167,24 @@ struct SubmitWindow {
     }
 };
 
-// Count consecutive busy samples in the same performance domain. A short
-// migrating background task must not unlock maximum L3 / DDR bandwidth.
+// Count consecutive busy samples across any performance domain (d1..d3) so a
+// genuine 1T compute workload that briefly migrates between X4 and A720 still
+// unlocks full L3 / DDR bandwidth, while 1-3 tick background spikes stay capped.
 struct SustainedLoad {
     unsigned ticks[4];
+    unsigned anyPTicks;
     bool update(const uint64_t busy[4]) {
         bool hot = false;
+        uint64_t maxP = 0;
         for (unsigned d = 1; d < 4; ++d) {
+            if (busy[d] > maxP) maxP = busy[d];
             if (busy[d] < 800) ticks[d] = 0;
-            else if (ticks[d] < 6) ++ticks[d];
-            hot |= ticks[d] == 6;
+            else if (ticks[d] < 2) ++ticks[d];
+            hot |= ticks[d] == 2;
         }
-        return hot;
+        if (maxP < 800) anyPTicks = 0;
+        else if (anyPTicks < 2) ++anyPTicks;
+        return hot || anyPTicks == 2;
     }
 };
 } // namespace TbPower

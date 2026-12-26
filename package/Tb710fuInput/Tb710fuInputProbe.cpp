@@ -42,8 +42,13 @@
 
 extern "C" int armcpu_sleep_register(const struct armcpu_sleep_board *);
 extern "C" volatile struct armcpu_sleep_stats armcpu_sleep_stats;
+extern "C" IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
+                                      uint32_t *state, uint64_t *count) __attribute__((weak_import));
+extern "C" IOReturn armcpu_spi_mask(uint32_t intid, bool masked) __attribute__((weak_import));
 extern "C" void tb710fu_cdc_sleep_suspend(void) __attribute__((weak_import));
 extern "C" void tb710fu_cdc_sleep_resume(void) __attribute__((weak_import));
+extern "C" void tb710fu_gop_sleep_suspend(void) __attribute__((weak_import));
+extern "C" void tb710fu_gop_sleep_resume(void) __attribute__((weak_import));
 extern "C" unsigned int tb710fu_wake_ready;
 #include <IOKit/IOLocks.h>
 extern "C" IOLock *tb710fu_rpmh_tcs2_lock(void) __attribute__((weak_import));
@@ -441,6 +446,49 @@ inline void gpio_spi_half_period(void)
     do {
         __asm__ volatile("isb\n\tmrs %0, cntpct_el0" : "=r"(now));
     } while ((now - start) < 6ull);
+}
+
+Region gTouchIrqPin{};
+volatile uint32_t gTouchIrqAttached = 0u;
+volatile uint32_t gTouchIrqCount = 0u;
+volatile uint32_t gTouchIrqWakeGen = 0u;
+volatile uint32_t gTouchIrqSpurious = 0u;
+uint32_t gTouchIrqEvent = 0u;
+
+void touch_tlmm_isr(void *)
+{
+    if (!gTouchIrqPin.va) return;
+    const uint32_t st = rd32(gTouchIrqPin, 0x0Cu);
+    if (st & 1u) {
+        wr32(gTouchIrqPin, 0x0Cu, 0u);
+        __atomic_store_n(&gTouchIrqSpurious, 0u, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&gTouchIrqCount, 1u, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&gTouchIrqWakeGen, 1u, __ATOMIC_RELEASE);
+        thread_wakeup(event_t(&gTouchIrqEvent));
+    } else {
+        const uint32_t sp = __atomic_add_fetch(&gTouchIrqSpurious, 1u, __ATOMIC_RELAXED);
+        if (sp >= 32u && armcpu_spi_mask) {
+            (void)armcpu_spi_mask(TB710FU_TLMM_SUMMARY_GIC_SPI + 32u, true);
+            __atomic_store_n(&gTouchIrqAttached, 2u, __ATOMIC_RELEASE);
+        }
+    }
+}
+
+void touch_wait_next_frame(unsigned timeoutMs, uint32_t seenGen)
+{
+    if (__atomic_load_n(&gTouchIrqAttached, __ATOMIC_ACQUIRE) != 1u ||
+        __atomic_load_n(&gTouchIrqCount, __ATOMIC_ACQUIRE) == 0u) {
+        IOSleep(timeoutMs);
+        return;
+    }
+    if (__atomic_load_n(&gTouchIrqWakeGen, __ATOMIC_ACQUIRE) != seenGen) return;
+    if (assert_wait_timeout(event_t(&gTouchIrqEvent), THREAD_UNINT, timeoutMs, NSEC_PER_MSEC) == THREAD_WAITING) {
+        if (__atomic_load_n(&gTouchIrqWakeGen, __ATOMIC_ACQUIRE) != seenGen) {
+            clear_wait(current_thread(), THREAD_AWAKENED);
+        } else {
+            (void)thread_block(THREAD_CONTINUE_NULL);
+        }
+    }
 }
 
 void touch_setup_pins_geni(void)
@@ -1274,20 +1322,35 @@ bool touch_prepare(void)
                     (p[3] >> TB710FU_TLMM_MUX_SHIFT) & TB710FU_TLMM_MUX_MASK);
     }
     {
-        Region irqPin{}, rstPin{};
+        Region rstPin{};
         uint32_t irqCfg = 0, irqAfter = 0, irqIo = 0, rstCfg = 0, rstIo = 0;
         if (map_region(TB710FU_TLMM_BASE + TB710FU_GPIO_TS_IRQ * TB710FU_TLMM_GPIO_STRIDE,
-                       TB710FU_TLMM_GPIO_STRIDE, irqPin)) {
-            irqCfg = rd32(irqPin, 0u);
+                       TB710FU_TLMM_GPIO_STRIDE, gTouchIrqPin)) {
+            irqCfg = rd32(gTouchIrqPin, 0u);
             /* DTS irq-gpios = <&tlmm 162 0x2001> (ACTIVE_LOW | PULL_UP). UEFI leaves
              * pull-down (0x0001) which holds active-low IRQ low; switch to input +
              * pull-up (3) + 8 mA (3<<6). */
             const uint32_t wantIrq = (irqCfg & ~(3u | (15u << 2) | (7u << 6) | (1u << 9))) |
                                      3u | (3u << 6);
-            wr32(irqPin, 0u, wantIrq);
-            irqAfter = rd32(irqPin, 0u);
-            irqIo = rd32(irqPin, 4u);
-            irqPin.keep->release();
+            wr32(gTouchIrqPin, 0u, wantIrq);
+            irqAfter = rd32(gTouchIrqPin, 0u);
+            irqIo = rd32(gTouchIrqPin, 4u);
+            /* Configure TLMM GPIO162 NEG_EDGE IRQ routed to APSS (TARGET_PROC=3):
+             * bit0=ENABLE, bit1=0(NEG), bits[3:2]=2(NEG_EDGE), bit4=RAW_STATUS_EN, bits[7:5]=3(APSS). */
+            wr32(gTouchIrqPin, 0x0Cu, 0u);
+            wr32(gTouchIrqPin, 0x08u, 0x79u);
+            wr32(gTouchIrqPin, 0x0Cu, 0u);
+            if (armcpu_spi_attach) {
+                uint32_t irqState = 0u;
+                const IOReturn irqKr = armcpu_spi_attach(TB710FU_TLMM_SUMMARY_GIC_SPI + 32u, false,
+                                                         touch_tlmm_isr, nullptr, &irqState, nullptr);
+                if (irqKr == kIOReturnSuccess && (irqState & 7u) == 3u) {
+                    __atomic_store_n(&gTouchIrqAttached, 1u, __ATOMIC_RELEASE);
+                }
+                TB710FU_LOG("touch: TLMM GPIO162 IRQ attach intid=%u kr=%x state=%x attached=%u\n",
+                            TB710FU_TLMM_SUMMARY_GIC_SPI + 32u, irqKr, irqState,
+                            __atomic_load_n(&gTouchIrqAttached, __ATOMIC_RELAXED));
+            }
         }
         if (map_region(TB710FU_TLMM_BASE + TB710FU_GPIO_PANEL_RESET * TB710FU_TLMM_GPIO_STRIDE,
                        TB710FU_TLMM_GPIO_STRIDE, rstPin)) {
@@ -1477,10 +1540,25 @@ TbTouchPacing gPointerPacing = {};
 
 inline uint64_t dynamic_touch_pace_ticks(void)
 {
-    unsigned hz = native_legacy_vblank_hz ? native_legacy_vblank_hz() : 0u;
-    if (hz < 30u || hz > 480u) hz = 120u;
-    unsigned paceHz = hz * 2u;
-    if (paceHz > 240u) paceHz = 240u;
+    static uint32_t overrideHz = 0u;
+    static bool overrideChecked = false;
+    if (!overrideChecked) {
+        uint32_t parsed = 0u;
+        if (PE_parse_boot_argn("tb710fu-touch-hz", &parsed, sizeof(parsed)) &&
+            parsed >= 30u && parsed <= 240u) {
+            overrideHz = parsed;
+        }
+        overrideChecked = true;
+    }
+    unsigned paceHz = overrideHz;
+    if (!paceHz) {
+        unsigned hz = native_legacy_vblank_hz ? native_legacy_vblank_hz() : 0u;
+        if (hz < 30u || hz > 480u) hz = 120u;
+        // Cap continuous drag HID pacing at <= 120 Hz (1x on <=120 Hz panels, 120 Hz on 144 Hz)
+        // so Catalyst/PlayCover/AppKit main threads are not flooded at 240 Hz while keeping
+        // touch-down/up transitions immediate via topologyChanged.
+        paceHz = (hz > 120u) ? 120u : hz;
+    }
     uint64_t ticks = 0u;
     nanoseconds_to_absolutetime(1000000000ull / paceHz, &ticks);
     return ticks;
@@ -1953,6 +2031,7 @@ void touch_loop(void)
         }
         dtwDown = false;
         dtwHaveFirst = false;
+        const uint32_t irqGenBefore = __atomic_load_n(&gTouchIrqWakeGen, __ATOMIC_ACQUIRE);
         struct tb710fu_nvt_point rawPoints[TB710FU_NVT_MAX_CONTACTS];
         struct tb710fu_track_point points[TB710FU_TRACK_SLOTS];
         int count;
@@ -2150,13 +2229,27 @@ void touch_loop(void)
                         reportBuf[3], reportBuf[4], reportBuf[5]);
         }
         const uint64_t now = mach_absolute_time();
+        const bool irqActive = (__atomic_load_n(&gTouchIrqAttached, __ATOMIC_ACQUIRE) == 1u &&
+                                __atomic_load_n(&gTouchIrqCount, __ATOMIC_ACQUIRE) > 0u);
         if (count > 0) {
             lastContact = now;
-            IOSleep(2);
+            if (irqActive) {
+                touch_wait_next_frame(8u, irqGenBefore);
+            } else {
+                IOSleep(5);
+            }
+        } else if (irqActive) {
+            // Hardware GPIO162 IRQ wakes immediately on next touch; long timeout cuts idle SPI polling ~16x.
+            const bool warm = lastContact && (now - lastContact < warmPollTicks);
+            touch_wait_next_frame(warm ? 20u : 250u, irqGenBefore);
         } else {
             // A following tap can arrive before the next display frame. Return to the
-            // ordinary idle poll after the gesture burst ends.
-            IOSleep(lastContact && now - lastContact < warmPollTicks ? 8 : 16);
+            // ordinary idle poll after the gesture burst ends, and back off deeply when dark.
+            if (tb710fu_backlight_is_off()) {
+                IOSleep(250);
+            } else {
+                IOSleep(lastContact && now - lastContact < warmPollTicks ? 8 : 24);
+            }
         }
     }
     TB710FU_LOG("touch: loop ended\n");
@@ -2435,18 +2528,21 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
     const bool cover = __atomic_load_n(&gWakeByCover, __ATOMIC_ACQUIRE);
     if (message == kIOMessageSystemWillSleep) {
         (void)tb710fu_backlight_power(false);
+        if (tb710fu_gop_sleep_suspend) tb710fu_gop_sleep_suspend();
         if (tb710fu_cdc_sleep_suspend) tb710fu_cdc_sleep_suspend();
         TB710FU_LOG("standby: system will sleep (entries=%u cover=%d)\n",
                     armcpu_sleep_stats.entries,
                     (int)__atomic_load_n(&gCoverClosed, __ATOMIC_RELAXED));
     } else if (message == kIOMessageSystemWillNotSleep) {
         if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
+        if (tb710fu_gop_sleep_resume) tb710fu_gop_sleep_resume();
     } else if (message == kIOMessageSystemWillPowerOn && root) {
         const char *why = cover ? "TB710FU hall cover"
                                 : (power ? "TB710FU power key" : "TB710FU standby wake");
         root->claimSystemWakeEvent(root, 1u, why);
     } else if (message == kIOMessageSystemHasPoweredOn) {
         if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
+        if (tb710fu_gop_sleep_resume) tb710fu_gop_sleep_resume();
         const auto &st = armcpu_sleep_stats;
         uint64_t hz = 0;
         __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
@@ -2555,6 +2651,7 @@ void keys_loop(void)
 
         if (__atomic_exchange_n(&gKeyResume, 0u, __ATOMIC_ACQ_REL)) {
             if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
+            if (tb710fu_gop_sleep_resume) tb710fu_gop_sleep_resume();
             pwrSleepDeadlineNs = sysSleepDeadlineNs = pwrDownNs = holdUntilNs = 0;
             wakePromoteRetryNs = 0u;
             wakePromoteReason = nullptr;
@@ -2756,7 +2853,11 @@ void keys_loop(void)
             }
         }
 
-        IOSleep(TB710FU_KEY_POLL_MS);
+        const bool keyActive = (pressed != 0u) || (prevStable != 0u) ||
+                               (pwrSleepDeadlineNs != 0u) || (sysSleepDeadlineNs != 0u);
+        const unsigned keySleepMs = keyActive ? TB710FU_KEY_POLL_MS :
+                                    (tb710fu_backlight_is_off() ? 100u : 30u);
+        IOSleep(keySleepMs);
     }
     TB710FU_LOG("keys: loop ended\n");
     thread_terminate(current_thread());
@@ -3466,7 +3567,7 @@ extern "C" int tb710fu_torch_set_ma(int ma)
 extern "C" void tb710fu_input_report(void)
 {
     printf("TB710FU Input: touch_ready=%u mode=%u fw=0x%02x buf=0x%06x frames=%u errors=%u contacts=%u last=%u,%u ptr=%u "
-           "keys_ready=%u pwr=%u wakes=%u sleeps=%u vol_up=%u vol_down=%u bl_off=%u touch_hid=%u touch_hid_fail=%u "
+           "irq=%u(%u) keys_ready=%u pwr=%u wakes=%u sleeps=%u vol_up=%u vol_down=%u bl_off=%u touch_hid=%u touch_hid_fail=%u "
            "cover=%d(%u/%u) torch=%dmA dtw=%d(%u) pen=%d(rc=%d,f=%u) pogo=%d(att=%d,uart=%u,rx=%u/%u)\n",
            __atomic_load_n(&gTouchReady, __ATOMIC_RELAXED),
            __atomic_load_n(&gTouchSpiMode, __ATOMIC_RELAXED),
@@ -3478,6 +3579,8 @@ extern "C" void tb710fu_input_report(void)
            __atomic_load_n(&gTouchLastX, __ATOMIC_RELAXED),
            __atomic_load_n(&gTouchLastY, __ATOMIC_RELAXED),
            __atomic_load_n(&gPointerReports, __ATOMIC_RELAXED),
+           __atomic_load_n(&gTouchIrqAttached, __ATOMIC_RELAXED),
+           __atomic_load_n(&gTouchIrqCount, __ATOMIC_RELAXED),
            __atomic_load_n(&gKeysReady, __ATOMIC_RELAXED),
            __atomic_load_n(&gKeyPowerPresses, __ATOMIC_RELAXED),
            __atomic_load_n(&gKeyWakes, __ATOMIC_RELAXED),
