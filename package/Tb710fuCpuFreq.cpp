@@ -220,7 +220,9 @@ uint32_t gPerfCapLevel[kDomains] = {};
 uint32_t gPerfWiLevel[kDomains] = {};
 uint32_t gPerfUiLevel[kDomains] = {};
 uint32_t gPerfInLevel[kDomains] = {};
+uint32_t gPerfIdleKnee[kDomains] = {};
 uint32_t gScreenOffCached = 0;
+uint32_t gFramingCached = 0;
 uint64_t gWiActiveEnd = 0;
 uint64_t gWiMaxHoldAbs = 0;
 struct alignas(64) PerfCswCounter {
@@ -804,15 +806,26 @@ void perfctlCsw(perfcontrol_event, uint32_t cpu_id, uint64_t timestamp, uint32_t
     const unsigned d = gCpuDomain[cpu_id];
     if (d >= kDomains || !__atomic_load_n(&gPerfDomainReady[d], __ATOMIC_ACQUIRE)) return;
 
+    const uint64_t wiEnd = __atomic_load_n(&gWiActiveEnd, __ATOMIC_RELAXED);
+    const bool wiActive = (wiEnd != 0u && timestamp < wiEnd);
+    const bool active = wiActive ||
+                        __atomic_load_n(&gFramingCached, __ATOMIC_RELAXED) != 0u ||
+                        __atomic_load_n(&gCurBusyPm[d], __ATOMIC_RELAXED) >= 250u;
     const perfcontrol_class_t cls = oncore->perfctl_class;
     uint32_t want = 0;
     if (cls == PERFCONTROL_CLASS_REALTIME || cls == PERFCONTROL_CLASS_UI ||
         cls == PERFCONTROL_CLASS_ABOVEUI) {
-        const uint64_t wiEnd = __atomic_load_n(&gWiActiveEnd, __ATOMIC_RELAXED);
-        const bool wiActive = (wiEnd != 0u && timestamp < wiEnd);
-        want = __atomic_load_n(wiActive ? &gPerfWiLevel[d] : &gPerfUiLevel[d], __ATOMIC_RELAXED);
-    } else if (cls == PERFCONTROL_CLASS_USER_INITIATED ||
-               cls == PERFCONTROL_CLASS_NONUI) {
+        if (wiActive) {
+            want = __atomic_load_n(&gPerfWiLevel[d], __ATOMIC_RELAXED);
+        } else if (active) {
+            want = __atomic_load_n(&gPerfUiLevel[d], __ATOMIC_RELAXED);
+        } else {
+            want = __atomic_load_n(&gPerfIdleKnee[d], __ATOMIC_RELAXED);
+        }
+    } else if (cls == PERFCONTROL_CLASS_USER_INITIATED) {
+        want = __atomic_load_n(active ? &gPerfInLevel[d] : &gPerfIdleKnee[d], __ATOMIC_RELAXED);
+    } else if (cls == PERFCONTROL_CLASS_NONUI) {
+        if (!active) return;
         want = __atomic_load_n(&gPerfInLevel[d], __ATOMIC_RELAXED);
     } else {
         return;
@@ -1024,6 +1037,7 @@ void governorThread(void *, wait_result_t) {
         const bool wiFraming = !screenOff && (wiEndNow != 0u && t < wiEndNow);
         const bool highFps = interacting || warming;
         const bool framing = (t < frameEnd) || highFps || wiFraming;
+        __atomic_store_n(&gFramingCached, framing ? 1u : 0u, __ATOMIC_RELAXED);
         if (framing) __atomic_fetch_add(&gFrameWindows, 1u, __ATOMIC_RELAXED);
 
         uint64_t busy[kDomains] = {};
@@ -1072,6 +1086,7 @@ void governorThread(void *, wait_result_t) {
                 __atomic_store_n(&gPerfWiLevel[d], (l.count - 1) * 85u / 100u, __ATOMIC_RELAXED);
                 __atomic_store_n(&gPerfUiLevel[d], (l.count - 1) * 65u / 100u, __ATOMIC_RELAXED);
                 __atomic_store_n(&gPerfInLevel[d], (l.count - 1) * 65u / 100u, __ATOMIC_RELAXED);
+                __atomic_store_n(&gPerfIdleKnee[d], (l.count - 1) * 35u / 100u, __ATOMIC_RELAXED);
                 __atomic_store_n(&gPerfDomainReady[d], 1u, __ATOMIC_RELEASE);
                 newlyReady |= deferred & (1u << d);
             }
