@@ -1044,9 +1044,9 @@ void governorThread(void *, wait_result_t) {
         const auto &thermalPol = TbPower::thermalPolicy(mode);
         // Mode-aware SM8650 smooth linear thermal envelope driven by CPU TSENS
         // (tsens0+tsens1), decoupled from GPU die temp:
-        // Saver: 78..87C, Balanced: 84..92C, Performance: 85..93C.
+        // Saver: 78..87C, Balanced: 84..92C, Performance: 86..94C.
         static constexpr uint32_t kHotCapKHz[kDomains] = {
-            1689600u, 2323200u, 2553600u, 2323200u
+            1689600u, 2515200u, 2803200u, 2515200u
         };
         const uint32_t thermalTaperPm =
             computeCpuThermalTaperPm(cpuTemp, thermalPol.cpuWarmTemp, thermalPol.cpuHotTemp);
