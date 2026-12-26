@@ -179,12 +179,12 @@ struct SustainedLoad {
         for (unsigned d = 1; d < 4; ++d) {
             if (busy[d] > maxP) maxP = busy[d];
             if (busy[d] < 800) ticks[d] = 0;
-            else if (ticks[d] < 4) ++ticks[d];
-            hot |= ticks[d] == 4;
+            else if (ticks[d] < 2) ++ticks[d];
+            hot |= ticks[d] == 2;
         }
         if (maxP < 800) anyPTicks = 0;
-        else if (anyPTicks < 4) ++anyPTicks;
-        return hot || anyPTicks == 4;
+        else if (anyPTicks < 2) ++anyPTicks;
+        return hot || anyPTicks == 2;
     }
 };
 } // namespace TbPower

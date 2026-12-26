@@ -1071,7 +1071,7 @@ void governorThread(void *, wait_result_t) {
                 __atomic_store_n(&gPerfCapLevel[d], l.count - 1, __ATOMIC_RELAXED);
                 __atomic_store_n(&gPerfWiLevel[d], (l.count - 1) * 85u / 100u, __ATOMIC_RELAXED);
                 __atomic_store_n(&gPerfUiLevel[d], (l.count - 1) * 65u / 100u, __ATOMIC_RELAXED);
-                __atomic_store_n(&gPerfInLevel[d], (l.count - 1) * 50u / 100u, __ATOMIC_RELAXED);
+                __atomic_store_n(&gPerfInLevel[d], (l.count - 1) * 65u / 100u, __ATOMIC_RELAXED);
                 __atomic_store_n(&gPerfDomainReady[d], 1u, __ATOMIC_RELEASE);
                 newlyReady |= deferred & (1u << d);
             }
