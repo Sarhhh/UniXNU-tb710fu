@@ -22,27 +22,24 @@ int main(int argc, char **argv) {
         }
         sleep(15);
     }
-    io_iterator_t iter = IO_OBJECT_NULL;
-    kern_return_t kr = IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("NativeUfs"), &iter);
-    if (kr != KERN_SUCCESS || !iter) {
-        fprintf(stderr, "tb710fu-mark-boot-ok: NativeUfs not found (kr=0x%x)\n", kr);
+    io_service_t blk = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NativeUfsBlock"));
+    if (blk == IO_OBJECT_NULL) {
+        fprintf(stderr, "tb710fu-mark-boot-ok: NativeUfsBlock not found\n");
         return 2;
     }
-    int ok = 0;
-    io_service_t svc;
-    while ((svc = IOIteratorNext(iter)) != IO_OBJECT_NULL) {
-        kern_return_t r = IORegistryEntrySetCFProperty(svc, CFSTR("MarkBootSuccessful"), kCFBooleanTrue);
-        if (r == KERN_SUCCESS) {
-            printf("tb710fu-mark-boot-ok: NativeUfs marked LUN4 boot_b successful (0x7F)\n");
-            ok = 1;
-        }
-        IOObjectRelease(svc);
-        if (ok) break;
-    }
-    IOObjectRelease(iter);
-    if (!ok) {
-        fprintf(stderr, "tb710fu-mark-boot-ok: no NativeUfs instance accepted MarkBootSuccessful\n");
+    io_registry_entry_t parent = IO_OBJECT_NULL;
+    kern_return_t kr = IORegistryEntryGetParentEntry(blk, kIOServicePlane, &parent);
+    IOObjectRelease(blk);
+    if (kr != KERN_SUCCESS || parent == IO_OBJECT_NULL) {
+        fprintf(stderr, "tb710fu-mark-boot-ok: NativeUfs parent not found (kr=0x%x)\n", kr);
         return 3;
     }
+    kr = IORegistryEntrySetCFProperty(parent, CFSTR("MarkBootSuccessful"), kCFBooleanTrue);
+    IOObjectRelease(parent);
+    if (kr != KERN_SUCCESS) {
+        fprintf(stderr, "tb710fu-mark-boot-ok: NativeUfs MarkBootSuccessful failed (kr=0x%x)\n", kr);
+        return 4;
+    }
+    printf("tb710fu-mark-boot-ok: NativeUfs marked LUN4 boot_b successful (0x7F)\n");
     return 0;
 }
