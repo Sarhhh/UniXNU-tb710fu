@@ -1,0 +1,73 @@
+name: opdunlock
+
+# Cloud build for the OPDUnlock suite required by OPDTouchControl's PIN/pattern unlock settings:
+# opd-unlockd (root LaunchDaemon), opd-unlock-ctl, and OPDUnlockPlugin.bundle (SecurityAgent plugin).
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tb710fu-opdunlock
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+
+jobs:
+  build:
+    name: Build OPDUnlock suite (macOS 26)
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - name: Check out TB710FU repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Select full Xcode toolchain
+        run: |
+          set -euo pipefail
+          ls -d /Applications/Xcode*.app
+          if [ ! -d /Applications/Xcode.app/Contents/Developer ]; then
+            XCODE_APP="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n1)"
+            test -n "$XCODE_APP"
+            sudo ln -sfn "$XCODE_APP" /Applications/Xcode.app
+          fi
+          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+          test -x /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc
+
+      - name: Build and package OPDUnlock suite
+        run: |
+          set -euo pipefail
+          cd tools/tb710fu-touch-suite/OPDUnlock
+          chmod +x build_and_install.sh restore_authdb.sh
+          OUT="$RUNNER_TEMP/OPDUnlock-out"
+          bash build_and_install.sh "$OUT"
+          for f in "$OUT/opd-unlockd" "$OUT/opd-unlock-ctl" "$OUT/OPDUnlockPlugin.bundle"; do
+            codesign --verify --deep --strict "$f"
+          done
+          plutil -lint "$OUT/OPDUnlockPlugin.bundle/Contents/Info.plist" org.unixnu.opd-unlockd.plist
+
+          PKG="$RUNNER_TEMP/opdunlock-package"
+          mkdir -p "$PKG"
+          cp -R "$OUT/OPDUnlockPlugin.bundle" "$PKG/OPDUnlockPlugin.bundle"
+          cp -p "$OUT/opd-unlockd" "$OUT/opd-unlock-ctl" "$PKG/"
+          cp -p org.unixnu.opd-unlockd.plist restore_authdb.sh "$PKG/"
+          cd "$PKG"
+          zip -qry "$RUNNER_TEMP/OPDUnlock-macos26.zip" \
+            OPDUnlockPlugin.bundle opd-unlockd opd-unlock-ctl org.unixnu.opd-unlockd.plist restore_authdb.sh
+          shasum -a 256 "$RUNNER_TEMP/OPDUnlock-macos26.zip"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tb710fu-opdunlock-${{ github.run_id }}
+          path: ${{ runner.temp }}/OPDUnlock-macos26.zip
+          if-no-files-found: error
+          retention-days: 7
