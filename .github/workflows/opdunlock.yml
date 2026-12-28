@@ -4,6 +4,9 @@ name: opdunlock
 # opd-unlockd (root LaunchDaemon), opd-unlock-ctl, and OPDUnlockPlugin.bundle (SecurityAgent plugin).
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/opdunlock.yml'
 
 permissions:
   contents: read
