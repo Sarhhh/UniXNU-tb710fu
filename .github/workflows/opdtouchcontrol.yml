@@ -1,0 +1,85 @@
+name: opdtouchcontrol
+
+# Cloud build for the macOS 26/27 OPDTouchControl.app
+# (control center + hardware monitor + virtual touch keyboard + Control Center widget).
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tb710fu-opdtouchcontrol
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+
+jobs:
+  build:
+    name: Build OPDTouchControl.app (macOS 26)
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - name: Check out TB710FU repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Select full Xcode toolchain
+        run: |
+          set -euo pipefail
+          ls -d /Applications/Xcode*.app
+          if [ ! -d /Applications/Xcode.app/Contents/Developer ]; then
+            XCODE_APP="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n1)"
+            test -n "$XCODE_APP"
+            sudo ln -sfn "$XCODE_APP" /Applications/Xcode.app
+          fi
+          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+          test -x /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/appintentsmetadataprocessor
+
+      - name: Build and package OPDTouchControl.app
+        run: |
+          set -euo pipefail
+          cd tools/tb710fu-touch-suite/OPDTouchControl
+          chmod +x build_and_install.sh install.sh
+          OUT="$RUNNER_TEMP/OPDTouchControl-out"
+          ./build_and_install.sh "$OUT"
+          APP="$OUT/OPDTouchControl.app"
+          codesign --verify --deep --strict "$APP"
+          plutil -lint "$APP/Contents/Info.plist" "$APP/Contents/PlugIns/OPDTouchControlWidget.appex/Contents/Info.plist"
+          test -s "$APP/Contents/PlugIns/OPDTouchControlWidget.appex/Contents/Resources/Metadata.appintents/extract.actionsdata"
+
+          PKG="$RUNNER_TEMP/opdtouchcontrol-package"
+          mkdir -p "$PKG"
+          cp -R "$APP" "$PKG/OPDTouchControl.app"
+          cp -p install.sh org.unixnu.opd-touch-ui.plist "$PKG/"
+          cat > "$PKG/INSTALL.txt" <<'TXT'
+OPDTouchControl (TB710FU 触控中心) cloud-built package
+
+Install on the tablet in macOS, as the logged-in graphical user (do NOT run with sudo):
+  unzip OPDTouchControl-macos26.zip -d OPDTouchControl-macos26
+  cd OPDTouchControl-macos26
+  chmod +x install.sh
+  ./install.sh ./OPDTouchControl.app
+
+Keep install.sh, OPDTouchControl.app and org.unixnu.opd-touch-ui.plist in the same folder.
+Extract the zip on macOS (or use scp and extract there) so executable bits and symlinks are preserved.
+After installation, allow Accessibility / Input Monitoring when macOS asks.
+TXT
+          cd "$PKG"
+          zip -qry "$RUNNER_TEMP/OPDTouchControl-macos26.zip" \
+            OPDTouchControl.app install.sh org.unixnu.opd-touch-ui.plist INSTALL.txt
+          shasum -a 256 "$RUNNER_TEMP/OPDTouchControl-macos26.zip"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tb710fu-opdtouchcontrol-${{ github.run_id }}
+          path: ${{ runner.temp }}/OPDTouchControl-macos26.zip
+          if-no-files-found: error
+          retention-days: 7
