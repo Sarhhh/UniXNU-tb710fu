@@ -59,18 +59,18 @@ jobs:
           cp -R "$APP" "$PKG/OPDTouchControl.app"
           cp -p install.sh org.unixnu.opd-touch-ui.plist "$PKG/"
           cat > "$PKG/INSTALL.txt" <<'TXT'
-OPDTouchControl (TB710FU 触控中心) cloud-built package
+          OPDTouchControl (TB710FU 触控中心) cloud-built package
 
-Install on the tablet in macOS, as the logged-in graphical user (do NOT run with sudo):
-  unzip OPDTouchControl-macos26.zip -d OPDTouchControl-macos26
-  cd OPDTouchControl-macos26
-  chmod +x install.sh
-  ./install.sh ./OPDTouchControl.app
+          Install on the tablet in macOS, as the logged-in graphical user (do NOT run with sudo):
+            unzip OPDTouchControl-macos26.zip -d OPDTouchControl-macos26
+            cd OPDTouchControl-macos26
+            chmod +x install.sh
+            ./install.sh ./OPDTouchControl.app
 
-Keep install.sh, OPDTouchControl.app and org.unixnu.opd-touch-ui.plist in the same folder.
-Extract the zip on macOS (or use scp and extract there) so executable bits and symlinks are preserved.
-After installation, allow Accessibility / Input Monitoring when macOS asks.
-TXT
+          Keep install.sh, OPDTouchControl.app and org.unixnu.opd-touch-ui.plist in the same folder.
+          Extract the zip on macOS (or use scp and extract there) so executable bits and symlinks are preserved.
+          After installation, allow Accessibility / Input Monitoring when macOS asks.
+          TXT
           cd "$PKG"
           zip -qry "$RUNNER_TEMP/OPDTouchControl-macos26.zip" \
             OPDTouchControl.app install.sh org.unixnu.opd-touch-ui.plist INSTALL.txt
