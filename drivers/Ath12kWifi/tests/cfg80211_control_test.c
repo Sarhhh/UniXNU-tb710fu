@@ -110,6 +110,8 @@ static int mock_sync(struct wiphy *wiphy) {
 static void mock_reset(void) { resets++; nw_scan_reset(&sync_state); }
 int cfg80211_scan(struct cfg80211_registered_device *device) {
   locked(); assert(device == rdev && rdev->scan_req && rdev->scan_req->req.n_channels);
+  /* Match rdev_scan in the locked Linux wireless core. */
+  if (!rdev->scan_req->req.n_ssids && rdev->scan_req->req.ssids) return -EINVAL;
   scan_calls++;
   return 0;
 }
@@ -173,6 +175,7 @@ static void finish_scan(struct net_device *dev, unsigned first, unsigned second,
   assert(req->n_channels == (second ? 2 : 1) && req->channels[0]->center_freq == first);
   if (second) assert(req->channels[1]->center_freq == second);
   assert(req->n_ssids == (passive ? 0 : 1));
+  assert((req->ssids == NULL) == passive);
   if (!passive) assert(req->ssids[0].ssid_len == 3);
   struct sk_buff *done = nl80211_build_scan_msg(rdev, &wdev, false);
   assert(done); nl80211_send_scan_msg(rdev, done);
@@ -285,6 +288,11 @@ int main(void) {
   assert(submissions[0] == 1 && submissions[1] == 1);
   assert(run_scan(5785) == NW_CONTROL_OK); finish_scan(dev, 5785, 0, true);
   assert(run_scan(0) == NW_CONTROL_OK); finish_scan(dev, 5180, 5785, false);
+  /* A request with no SSID entries is passive even on an active channel. */
+  begin(NW_CONTROL_SCAN);
+  assert(!nw_control_put(&request, NW_CONTROL_ATTR_SCAN_SSIDS, NULL, 0));
+  assert(!nw_control_put_u32(&request, NW_CONTROL_ATTR_SCAN_FREQUENCIES, 5180));
+  assert(exchange() == NW_CONTROL_OK); finish_scan(dev, 5180, 0, true);
   assert(submissions[0] == 1 && submissions[1] == 2);
   assert(!six.flags && expanded[1].flags == IEEE80211_CHAN_NO_IR && expanded[2].flags == IEEE80211_CHAN_DISABLED);
   u64 previous = generation; assert(!nw_cfg80211_begin_attempt() && generation > previous && opens == 2 && stops == 1);

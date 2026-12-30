@@ -119,6 +119,9 @@ static int scan(struct cfg80211_registered_device *rdev, const struct nw_control
   for (unsigned i = 0; i < request->req.n_channels; i++)
     if (!nw_scan_passive_only(request->req.channels[i])) { passive = false; break; }
   if (passive) request->req.n_ssids = 0;
+  /* Linux rdev_scan rejects a non-NULL SSID list on passive scans.
+   * Keep the inline allocation for IE offsets, but expose no list. */
+  if (!request->req.n_ssids) request->req.ssids = NULL;
   if (reg_sync_hook) {
     int sync = reg_sync_hook(wiphy);
     if (sync) { kfree(request); return sync; }

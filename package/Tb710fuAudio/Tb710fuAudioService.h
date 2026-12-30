@@ -162,6 +162,7 @@ public:
     uint32_t micHwOk = 0;
     uint32_t micClockSent = 0;
     uint32_t micClockReady = 0;
+    uint32_t micClockRefusal = 0;
     uint32_t captureDrops = 0;
     bool ioAudioFamily = false;   // looked up by name at start; never a link symbol
 
@@ -177,7 +178,7 @@ public:
     void pumpCaptureReads(uint64_t now);
     bool startGraph(bool allowStreaming);
     bool mapBuffer();
-    void tickOnce();
+    void tickOnce(IOTimerEventSource *sender);
     bool linkReady();
     uint64_t nowUs();
     int pushPacket(const uint8_t *packet, uint32_t bytes);

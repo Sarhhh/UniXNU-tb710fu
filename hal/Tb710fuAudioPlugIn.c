@@ -58,9 +58,21 @@ static uint64_t gAnchorHost = 0;
 static uint64_t gZeroSeed = 1;
 static uint32_t gStagingChunk = 0;
 static uint32_t gStagingFrames = 0;
-static UInt32 gCapChunk = 0;
-static UInt32 gCapFrames = 0;
-static int gCapActive = 0;
+typedef struct {
+    uint64_t host;
+    uint32_t request;
+    double nextSample;
+    int sampleValid;
+} Tb710fuPlaybackTail;
+static Tb710fuPlaybackTail gPlay;
+typedef struct {
+    uint32_t sequence, frames;  /* Full fetched sequence, not just the slot number. */
+    uint32_t request;
+    uint64_t host, refusedAt;
+    double sample;
+    int sampleValid, active, needsStop;
+} Tb710fuCaptureCursor;
+static Tb710fuCaptureCursor gCap;
 
 /* Real-time microphone DSP state (48 kHz stereo):
  *   1. 2nd-order Butterworth HPF @ 100 Hz (removes residual DC, rumble, breath pops)
@@ -1084,8 +1096,6 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID obj, UInt32 
         gZeroSeed++;
         gStagingChunk = gShared ? (gShared->produced % TB710FU_AUDIO_CHUNKS) : 0;
         gStagingFrames = 0;
-        gCapActive = 0;
-        gCapFrames = 0;
         micDspReset();
         if (!callScalar1(kTb710fuAudioStart, 1)) {
             /* The user client records the stream mask even on a failed start. */
@@ -1108,9 +1118,10 @@ static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID obj, UInt32 c
     if (gIoUsers > 0) {
         gIoUsers--;
         if (gIoUsers == 0) {
-            callScalar1(kTb710fuAudioStop, 3);
-            gCapActive = 0;
-            gCapFrames = 0;
+            const int stopped = callScalar1(kTb710fuAudioStop, 3);
+            const int retry = !stopped && (gCap.active || gCap.needsStop);
+            gCap = (Tb710fuCaptureCursor){.needsStop = retry};
+            micDspReset();
         }
     }
     pthread_mutex_unlock(&gLock);
@@ -1145,12 +1156,53 @@ static OSStatus BeginIOOperation(AudioServerPlugInDriverRef d, AudioObjectID obj
 { (void)d; (void)obj; (void)c; (void)op; (void)n; (void)i; return kAudioHardwareNoError; }
 
 
+/* CoreAudio can keep this duplex device open for playback while another
+ * input is selected. The capture producer drops NEW data on a full queue.
+ * Even the newest queued period may predate the switch. Retire outstanding
+ * reads and empty the queue using the service's capture-only stop/start.
+ * Prefer the input timeline. A continuous clock also catches sleep or a
+ * missing timeline, allowing a full ring of scheduling jitter. */
+static int prepareCapture(UInt32 frames, const AudioServerPlugInIOCycleInfo *info)
+{
+    const uint64_t now = mach_continuous_time();
+    const int valid = info && (info->mInputTime.mFlags & kAudioTimeStampSampleTimeValid) &&
+                      isfinite(info->mInputTime.mSampleTime);
+    const double sample = valid ? info->mInputTime.mSampleTime : 0.0;
+    if (gCap.active) {
+        const double limit = ((double)gCap.request + kRingFrames) * gHostTicksPerFrame;
+        if (now < gCap.host || (double)(now - gCap.host) > limit ||
+            (gCap.frames == kChunkFrames && (double)(now - gCap.refusedAt) > limit) ||
+            (valid && gCap.sampleValid &&
+             (sample < gCap.sample || sample > gCap.sample + gCap.request + 0.5)))
+            gCap.needsStop = 1;
+    }
+    if (gCap.needsStop) {
+        gCap = (Tb710fuCaptureCursor){.needsStop = 1};
+        micDspReset();
+        if (!callScalar1(kTb710fuAudioStop, 2)) return 0;
+        gCap.needsStop = 0;
+    }
+    if (!gCap.active) {
+        if (!callScalar1(kTb710fuAudioStart, 2)) {
+            /* A failed start can still set the service's capture mask. */
+            gCap.needsStop = !callScalar1(kTb710fuAudioStop, 2);
+            return 0;
+        }
+        gCap.active = 1;
+    }
+    gCap.request = frames;
+    gCap.host = now;
+    gCap.sample = sample;
+    gCap.sampleValid = valid;
+    return 1;
+}
+
 static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID obj, AudioObjectID stream, UInt32 clientId,
                               UInt32 opId, UInt32 frameCount, const AudioServerPlugInIOCycleInfo *info,
                               void *mainBuf, void *secBuf)
 {
-    (void)d; (void)obj; (void)stream; (void)clientId; (void)info; (void)secBuf;
-    if (!mainBuf) return kAudioHardwareNoError;
+    (void)d; (void)obj; (void)stream; (void)clientId; (void)secBuf;
+    if (!mainBuf || !frameCount) return kAudioHardwareNoError;
     if (!gShared || !gChunksBase) {
         if (opId == kAudioServerPlugInIOOperationReadInput)
             memset(mainBuf, 0, frameCount * kChannels * sizeof(Float32));
@@ -1158,30 +1210,32 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID obj, A
     }
 
     if (opId == kAudioServerPlugInIOOperationReadInput) {
-        if (!gCapActive) {
-            gCapActive = callScalar1(kTb710fuAudioStart, 2);
-            if (!gCapActive) {
-                memset(mainBuf, 0, frameCount * kChannels * sizeof(Float32));
-                return kAudioHardwareNoError;
-            }
+        if (!prepareCapture(frameCount, info)) {
+            memset(mainBuf, 0, frameCount * kChannels * sizeof(Float32));
+            return kAudioHardwareNoError;
         }
         Float32 *dst = (Float32 *)mainBuf;
         UInt32 done = 0;
         const uint8_t *capBase = gChunksBase + TB710FU_AUDIO_SHARED_BYTES;
         while (done < frameCount) {
-            if (gCapFrames == 0) {
-                const uint32_t tail = __atomic_load_n(&gShared->fetched, __ATOMIC_ACQUIRE);
-                const uint32_t head = __atomic_load_n(&gShared->captured, __ATOMIC_ACQUIRE);
-                if (head == tail || head - tail > TB710FU_AUDIO_CHUNKS) {
-                    memset(dst + done * kChannels, 0, (frameCount - done) * kChannels * sizeof(Float32));
-                    break;
-                }
-                gCapChunk = tail % TB710FU_AUDIO_CHUNKS;
+            const uint32_t tail = __atomic_load_n(&gShared->fetched, __ATOMIC_ACQUIRE);
+            const uint32_t head = __atomic_load_n(&gShared->captured, __ATOMIC_ACQUIRE);
+            if (gCap.frames && (gCap.sequence != tail || head == tail)) {
+                /* A flush or a lost ACK can replace a partially read slot. */
+                gCap.frames = 0;
+                micDspReset();
             }
-            UInt32 avail = kChunkFrames - gCapFrames;
+            if (head == tail || head - tail > TB710FU_AUDIO_CHUNKS) {
+                if (head != tail) gCap.needsStop = 1;
+                memset(dst + done * kChannels, 0, (frameCount - done) * kChannels * sizeof(Float32));
+                break;
+            }
+            gCap.sequence = tail;
+            const uint32_t chunk = tail % TB710FU_AUDIO_CHUNKS;
+            UInt32 avail = kChunkFrames - gCap.frames;
             UInt32 take = (frameCount - done < avail) ? (frameCount - done) : avail;
-            const volatile int16_t *src = (const volatile int16_t *)(capBase + gCapChunk * TB710FU_AUDIO_CHUNK_BYTES)
-                + gCapFrames * kChannels;
+            const volatile int16_t *src = (const volatile int16_t *)(capBase + chunk * TB710FU_AUDIO_CHUNK_BYTES)
+                + gCap.frames * kChannels;
 #ifdef TB710FU_HAL_RAW_TEST
             for (UInt32 i = 0; i < take * kChannels; ++i)
                 dst[done * kChannels + i] = (Float32)src[i] / 32768.0f;
@@ -1195,17 +1249,20 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID obj, A
                                    inL, inR, makeupGain);
             }
 #endif
-            gCapFrames += take;
+            gCap.frames += take;
             done += take;
-            if (gCapFrames == kChunkFrames) {
+            if (gCap.frames == kChunkFrames) {
                 // Keep the full cursor on refusal so that the next callback
                 // retries the acknowledgement without replaying the period.
-                if (!callScalar1(kTb710fuAudioFetchCapture, gCapChunk)) {
+                if (!callScalar1(kTb710fuAudioFetchCapture, chunk)) {
+                    /* Timely callbacks can still leave the producer blocked.
+                     * Retrying a refused ACK must not refresh this deadline. */
+                    if (take) gCap.refusedAt = gCap.host;
                     if (done < frameCount)
                         memset(dst + done * kChannels, 0, (frameCount - done) * kChannels * sizeof(Float32));
                     break;
                 }
-                gCapFrames = 0;
+                gCap.frames = 0;
             }
         }
         return kAudioHardwareNoError;
@@ -1213,6 +1270,19 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID obj, A
 
     if (opId != kAudioServerPlugInIOOperationWriteMix) return kAudioHardwareNoError;
 
+    /* A recording client may keep this duplex device open while the
+     * default output switches to a USB DAC. Do not prepend the old partial
+     * 10 ms period to a new playback session. Never restart capture here. */
+    const uint64_t now = mach_continuous_time();
+    const int valid = info && (info->mOutputTime.mFlags & kAudioTimeStampSampleTimeValid) &&
+                      isfinite(info->mOutputTime.mSampleTime);
+    const double sample = valid ? info->mOutputTime.mSampleTime : 0.0;
+    if (gStagingFrames) {
+        const double limit = ((double)gPlay.request + kRingFrames) * gHostTicksPerFrame;
+        if (now < gPlay.host || (double)(now - gPlay.host) > limit ||
+            (valid && gPlay.sampleValid && fabs(sample - gPlay.nextSample) > 0.5))
+            gStagingFrames = 0;
+    }
     const Float32 *src = (const Float32 *)mainBuf;
     UInt32 done = 0;
     while (done < frameCount) {
@@ -1234,6 +1304,8 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID obj, A
             gStagingFrames = 0;
         }
     }
+    if (gStagingFrames)
+        gPlay = (Tb710fuPlaybackTail){now, frameCount, sample + frameCount, valid};
     return kAudioHardwareNoError;
 }
 

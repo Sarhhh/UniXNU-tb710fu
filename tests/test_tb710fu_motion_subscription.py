@@ -12,6 +12,11 @@ SENS = ROOT / "package/Tb710fuSensors"
 ADSP = ROOT / "package/Tb710fuAdsp"
 
 HEAD = r"""
+// The bridge includes Darwin sysctl types. Some host runners request only
+// POSIX names for unrelated fixtures in the same compiler environment.
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1
+#endif
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -23,7 +28,7 @@ constexpr uint32_t kEvQrtrUp = 2, kEvQrtrRx = 1;
 static void wakeVar(volatile uint32_t *, uint32_t) {}
 static uint64_t clockMs = 100;
 static bool dark, failSend;
-static unsigned sends, hellos, announcements;
+static unsigned sends, hellos, announcements, refuseOnce;
 static uint64_t nowMs() { return clockMs; }
 static bool tb710fu_backlight_is_off() { return dark; }
 static void tb710fu_backlight_auto_lux(uint32_t) {}
@@ -36,17 +41,18 @@ static int tb710fu_power_link_send(Tb710fuPowerLink *, const uint8_t *packet, ui
     ++sends;
     if (packet[4] == QCOM_QRTR_HELLO) ++hellos;
     if (packet[4] == QCOM_QRTR_NEW_SERVER) ++announcements;
-    return failSend ? -1 : 0;
+    return failSend || sends == refuseOnce ? -1 : 0;
 }
 """
 
 SYSCTL = r"""
-static int sysctlbyname(const char *name, char *buf, size_t *n, void *, int) {
+static bool readVector(const char *name, char *buf, size_t n) {
+    assert(!strcmp(name, "kern.tb710fu_gravity") || !strcmp(name, "kern.tb710fu_accel"));
     int32_t v[3];
     int rc = strstr(name, "gravity") ? tb710fu_gravity_get_mms2(v) : tb710fu_accel_get_mms2(v);
-    if (rc) snprintf(buf, *n, "unavailable");
-    else snprintf(buf, *n, "%d,%d,%d", v[0], v[1], v[2]);
-    return 0;
+    if (rc) snprintf(buf, n, "unavailable");
+    else snprintf(buf, n, "%d,%d,%d", v[0], v[1], v[2]);
+    return true;
 }
 """
 
@@ -58,7 +64,7 @@ static void control(uint32_t type, uint32_t port = 7) {
 }
 
 static void report(SscSuid id, uint32_t x, uint32_t y, uint32_t node = 2, uint32_t port = 7,
-                   const char *discovery = nullptr) {
+                   const char *discovery = nullptr, uint32_t z = 0, bool defer = false) {
     // QRTR DATA with a QMI report containing a real protobuf sensor sample.
     uint32_t packet[64] = {1, QCOM_QRTR_DATA, node, port, 0, 0, 1, kQrtrSscPort};
     auto *qmi = (uint8_t *)(packet + 8);
@@ -78,16 +84,18 @@ static void report(SscSuid id, uint32_t x, uint32_t y, uint32_t node = 2, uint32
         spb_put_fixed64(&out, 1, id.low); spb_put_fixed64(&out, 2, id.high);
         spb_close(&out, target);
     } else {
-        for (auto value : {x, y, 0u}) spb_put_fixed32(&out, 1, value);
+        for (auto value : {x, y, z}) spb_put_fixed32(&out, 1, value);
     }
     spb_close(&out, sample); spb_close(&out, ev);
     unsigned n = spb_done(&out); assert(n && n < 200);
     qmi[0] = SSC_QMI_INDICATION; qmi[3] = SSC_QMI_REPORT; qmi[5] = n + 5;
     qmi[7] = 2; qmi[8] = n + 2; qmi[10] = n;
     packet[5] = n + 12;
-    assert(!qcom_qrtr_receive(&gSens.qrtr, (uint8_t *)packet, 32 + packet[5]));
+    qrtrLinkReceive(nullptr, (const uint8_t *)packet, 32 + packet[5]);
+    if (!defer) serviceSensorQrtr();
 }
 int main() {
+    auto tbReadQuarterTurn = [] { return tbReadQuarterTurnWith(readVector); };
     auto &q = gSens.qrtr;
     static QrtrPkt ring[kQrtrRingSlots];
     static Tb710fuPowerLink link;
@@ -114,10 +122,10 @@ int main() {
     };
     discover();
     report(gravity, nine, 0); report(accel, 0, nine);
-    assert(tbReadQuarterTurn() == 0 && gSens.orientationDeg == 90);
+    assert(tbReadQuarterTurn() == 0 && tb710fu_orientation_get_deg() == 90);
     dark = true; step();
     report(gravity, 0, nine); report(accel, nine, 0);
-    assert(tbReadQuarterTurn() == -1 && gSens.orientationDeg == -1);
+    assert(tbReadQuarterTurn() == -1 && tb710fu_orientation_get_deg() == -1);
     assert(gSens.gravEvents == 1 && gSens.accelEvents == 1);
     failSend = true; dark = false; step();
     assert(!gSens.gravSubSent && !gSens.accelSubSent);
@@ -127,7 +135,7 @@ int main() {
     clockMs += 2999; step(); assert(sends == before);
     clockMs++; step(); assert(sends == before + 2);
     report(accel, 0, nine);
-    assert(tbReadQuarterTurn() == 1 && gSens.orientationDeg == 0);
+    assert(tbReadQuarterTurn() == 1 && tb710fu_orientation_get_deg() == 0);
     // Gravity alone has not produced a first sample. A failed retry
     // doesn't invalidate the successful request already in flight.
     failSend = true; clockMs += 3000; report(accel, 0, nine);
@@ -187,22 +195,22 @@ int main() {
     // A silent gravity stream must stop masking live portrait acceleration.
     for (int i = 1; i < 60; ++i) {
         clockMs += 50; portrait(); step();
-        assert(sends == before && tbReadQuarterTurn() == 0);
+        assert(sends == before && tbReadQuarterTurn() == (i < 20 ? 0 : 1));
     }
     clockMs += 49;
     report(nextGravity, 0x7fc00000u, 0, 2, 8); // NaN is not a sample
-    step(); assert(sends == before && tbReadQuarterTurn() == 0);
+    step(); assert(sends == before && tbReadQuarterTurn() == 1);
     failSend = true; ++clockMs; portrait(); step();
-    assert(tbReadQuarterTurn() == 1 && gSens.orientationDeg == 0);
+    assert(tbReadQuarterTurn() == 1 && tb710fu_orientation_get_deg() == 0);
     assert(!gSens.gravValid && gSens.accelValid && sends == before + 1);
     failSend = false;
     clockMs += 2999; step(); assert(sends == before + 1);
     // Both sources are now silent. One gravity retry and one accel retry.
     ++clockMs; step();
     assert(sends == before + 3 && !gSens.accelValid && !gSens.gravValid);
-    assert(tbReadQuarterTurn() == -1 && gSens.orientationDeg == -1);
+    assert(tbReadQuarterTurn() == -1 && tb710fu_orientation_get_deg() == -1);
     landscape(); step();
-    assert(tbReadQuarterTurn() == 0 && gSens.orientationDeg == 90);
+    assert(tbReadQuarterTurn() == 0 && tb710fu_orientation_get_deg() == 90);
     clockMs += 3000; landscape(); step();
     assert(sends == before + 4 && gSens.gravValid && !gSens.accelValid);
     portrait(); step();
@@ -210,17 +218,51 @@ int main() {
     // Accel alone expires without disturbing live gravity or resending it.
     clockMs += 3000; landscape(); step();
     assert(sends == before + 5 && !gSens.accelValid && gSens.gravValid);
-    assert(tbReadQuarterTurn() == 0 && gSens.orientationDeg == 90);
+    assert(tbReadQuarterTurn() == 0 && tb710fu_orientation_get_deg() == 90);
     const auto accelEvents = gSens.accelEvents, gravEvents = gSens.gravEvents;
     dark = true; step(); before = sends;
     clockMs += 6000; landscape(); portrait(); step();
-    assert(sends == before && tbReadQuarterTurn() == -1 && gSens.orientationDeg == -1);
+    assert(sends == before && tbReadQuarterTurn() == -1 && tb710fu_orientation_get_deg() == -1);
     assert(gSens.accelEvents == accelEvents && gSens.gravEvents == gravEvents);
     dark = false; step(); assert(tbReadQuarterTurn() == -1);
-    portrait(); step(); assert(tbReadQuarterTurn() == 1 && gSens.orientationDeg == 0);
+    portrait(); step(); assert(tbReadQuarterTurn() == 1 && tb710fu_orientation_get_deg() == 0);
 
+    // Reject only the accelerometer disable. Keep the original target,
+    // invalidate motion immediately and retry without resending accepted stops.
+    before = sends;
+    refuseOnce = before + 2;
+    dark = true; step();
+    assert(sends == before + 3 && tbReadQuarterTurn() == -1);
+    assert(gSens.pendingStopCount == 1 && ssc_suid_equal(&gSens.pendingStops[0], &gSens.accelSuid));
+    clockMs += 2999; step(); assert(sends == before + 3);
+    ++clockMs; failSend = true; step(); assert(sends == before + 4);
+    failSend = false;
+    clockMs += 2999; step(); assert(sends == before + 4);
+    ++clockMs; step(); assert(sends == before + 5);
+    clockMs += 6000; step(); assert(sends == before + 5);
+    dark = false; step();
+    portrait(); step(); assert(tbReadQuarterTurn() == 1);
+
+    // A wake at the retry deadline must only reconfigure the live streams.
+    failSend = true; dark = true; step(); before = sends;
+    failSend = false; clockMs += 3000; dark = false; step();
+    assert(sends == before + 3);
+    portrait(); step(); assert(tbReadQuarterTurn() == 1);
+    assert(!gSens.pendingStopCount);
+    gSens.gyroSuidFound = gSens.gyroSubSent = true;
+    const SscSuid oldGyro{55, 66};
+    gSens.gyroSuid = oldGyro;
+    failSend = true; dark = true; step();
+    assert(gSens.pendingStopCount == 4);
+    report({77, 88}, 0, 0, 2, 8, "gyro");
+    assert(gSens.gyroSuid.low == 77);
+    clockMs += 3000; step(); failSend = false;
+    assert(gSens.pendingStopCount == 4 && ssc_suid_equal(&gSens.pendingStops[3], &oldGyro));
+    before = sends; clockMs += 3000;
     // Same-address withdrawal and return in a single drain must lose the old subscription.
     control(QCOM_QRTR_DEL_SERVER, 8); control(QCOM_QRTR_NEW_SERVER, 8); step();
+    assert(sends == before && !gSens.pendingStopCount);
+    dark = false; step();
     assert(gSens.snsUp && !gSens.accelSuidFound && !gSens.gravSuidFound);
     assert(!gSens.accelSubSent && !gSens.gravSubSent && tbReadQuarterTurn() == -1);
     discover(); report(accel, 0, nine, 2, 8); assert(tbReadQuarterTurn() == 1);
@@ -236,8 +278,27 @@ int main() {
     assert(q.local_count == 2 && announcements == 3 && hellos == 5 && q.tx_refused >= 2);
     discover(); report(gravity, nine, 0, 2, 8); assert(tbReadQuarterTurn() == 0);
 
+    // A coherent vector expires at 1 s, independently of the worker.
+    int32_t v[3] = {};
+    assert(!tb710fu_gravity_get_mms2(v) && v[0] == 9000 && v[1] == 0 && v[2] == 0);
+    ++gSens.gravSample.sequence;
+    assert(tb710fu_gravity_get_mms2(v) == -1);
+    ++gSens.gravSample.sequence;
+    clockMs += 999; assert(tb710fu_orientation_get_deg() == 90);
+    ++clockMs; assert(tb710fu_orientation_get_deg() == -1);
+    const auto delivered = gSens.gravEvents;
+    report(gravity, nine, 0, 2, 8, nullptr, 0, true);
+    clockMs += 1000; step();
+    assert(gSens.gravEvents == delivered && tbReadQuarterTurn() == -1);
+    report(accel, 0, nine, 2, 8);
+    report(gravity, nine, 0, 2, 8, nullptr, nine);
+    assert(tb710fu_orientation_get_deg() == -1 && tbReadQuarterTurn() == -1);
+    report(gravity, nine | 0x80000000u, 0, 2, 8); assert(tb710fu_orientation_get_deg() == 270);
+    report(gravity, 0, nine | 0x80000000u, 2, 8); assert(tb710fu_orientation_get_deg() == 180);
+
     // A refused automatic HELLO reply also starts the retry interval.
     qrtrLinkState(nullptr, 0); qrtrLinkState(nullptr, 1);
+    assert(tb710fu_orientation_get_deg() == -1); // no worker pass since the link changed
     failSend = true; control(QCOM_QRTR_HELLO); step();
     assert(hellos == 6 && !q.hello_sent && q.hello_received && !gSens.snsUp);
     failSend = false; clockMs += 2999; step(); assert(hellos == 6);
@@ -265,6 +326,7 @@ class MotionSubscription(unittest.TestCase):
             part("static bool sendSscRequest(", "static void sscWorker("),
             "static void step() {", part("serviceSensorQrtr();", "// Seed AppleHIDALS"), "}",
             part('extern "C" int tb710fu_accel_get_mms2(', 'extern "C" int tb710fu_gyro_get_mrads('),
+            part('extern "C" int32_t tb710fu_orientation_get_deg(', 'extern "C" size_t tb710fu_sensors_report('),
             SYSCTL, motion[motion.index("static inline int tbQuarterTurn("):], CHECKS,
         ]
         with tempfile.TemporaryDirectory() as tmp:

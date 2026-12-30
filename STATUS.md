@@ -7,7 +7,7 @@
 
 - **Adreno 750 NativeMetal & 60/120/144 Hz Display (`pl298`, PR #26 + #32 + `0044` lock-free)**:
   - Zero-copy 4-pipe DPU direct scanout (`VIG0..3`, `copy=0`) with flash-free 60/120/144 Hz HFP-DFPS, early pre-vblank fence recheck (`fwait`), and HS DCS switching.
-  - NativeMetal V2 (`UniXNU/NativeMetal@24d1597`, patches `0001`–`0053`): A750 GMEM DS-clear fusion, flat TLS per-draw SDS dedup, small-buffer view pool, IOSurface prefault, lock-free non-purgeable `contents`, `BlitCopyBuffer` byte-range hazard tracking, 32 B+ `CP_MEMCPY` coalescing, bounded FC LRU (`0049`), UBO specialization (`0050`), RO/host-mapped blits (`0051`–`0052`), and BC7 copy bounds (`0053`, 7/7 hardware verified).
+  - NativeMetal V2 (`UniXNU/NativeMetal@7b8620c`, 45 patches through `0061`): A750 GMEM DS-clear fusion, flat TLS per-draw SDS dedup, small-buffer view pool, IOSurface prefault, lock-free non-purgeable `contents`, `BlitCopyBuffer` byte-range hazard tracking, 32 B+ `CP_MEMCPY` coalescing, bounded FC LRU (`0049`), UBO specialization (`0050`), RO/host-mapped blits (`0051`–`0052`), and BC7 copy bounds (`0053`, 7/7 hardware verified).
   - PlayCover MCPE 16-chunk (`3200×2000`): static **72 → 114.3 FPS**, active 15s movement **80.1 FPS**, 0 GPU faults; Java 26.4.1 (`3200×2000`) **56.9 FPS**.
 - **Power Modes, Dynamic MPIDR CPUFreq & Boot Reliability (PR #20 + #22 + #24 + #30 + #34)**:
   - Dynamic `/cpus/*/reg` MPIDR-to-EPSS domain mapping + power-mode-aware CPU/GPU thermal envelopes (`Saver`/`Balanced`/`Performance`, 93.5°C emergency floor) synced with `pmset powermode`.

@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 // CDC operates at USB 2.0 full/high speed even on a SuperSpeed host.
-// bMaxPower is in 2 mA units. Wait for the SET_CONFIGURATION status stage.
+// bMaxPower is in 2 mA units (max 250 = 500 mA for USB 2.0 descriptor).
 #define TB710FU_USB2_CONFIGURED_MA 500u
 
 #ifdef __cplusplus

@@ -25,6 +25,8 @@ if not compiler: raise SystemExit("clang is required")
 flags = ["-O2", "-g", "-Wall", "-MMD", "-Werror=implicit-function-declaration",
          "-I" + str(root / "include"), "-I" + str(root / "userspace"),
          "-I" + str(root / "out/wpa-src/wpa_supplicant")]
+if args.target == "macos":
+    flags.append("-DNW_TB710FU_REGION_STORE=1")
 link = []
 if args.target in ("ios", "macos"):
     sdk = subprocess.check_output(["xcrun", "--sdk", "iphoneos" if args.target == "ios" else "macosx", "--show-sdk-path"],

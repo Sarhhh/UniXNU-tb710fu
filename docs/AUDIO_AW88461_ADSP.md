@@ -258,7 +258,7 @@ setting gain. Otherwise the gain must succeed before unmuting. Storage callbacks
 outside the audio loop and the state mutex. The status field `volume_db` reports the
 positive magnitude of attenuation, so a value of 36 means −36 dB.
 
-Build the bundle on the tablet with `python3 scripts/build-tb710fu-audio-hal.py OUTDIR`.
+Build the bundle on a Mac with `python3 scripts/build-tb710fu-audio-hal.py OUTDIR`.
 Include its three files in the boot addon under `Library/Audio/Plug-Ins/HAL/`
 (the macOS addon installer writes `Library/` entries to `/Library/`) and its
 CDHash in the trust cache. Updating only `kernel.macho` in `vendor_boot` leaves
@@ -273,6 +273,50 @@ reported 36 dB attenuation and mute. After restoring 0% and mute, a two-second
 zero-filled stream completed 277 writes with 96 dB attenuation and mute still set.
 The unmuted restart path was tested with the mock host. This run did not play an
 audible signal or record microphone input.
+
+## Package the HAL for macOS 27
+
+Use a Mac with Xcode and the pinned UniXNU checkout. Start from the matching
+NGPUADD2 boot addon with the other required components already present.
+Set `BASE_ADDON` to that file and `OUTPUT_ADDON` to an unused output path.
+To reuse a signed build, point `hal` at the directory containing its
+`Tb710fuAudio.driver` and `trust.json`, then run only the two addon commands.
+
+```sh
+hal=build/tb710fu-hal
+python3 scripts/build-tb710fu-audio-hal.py "$hal"
+python3 scripts/build-tb710fu-audio-hal.py "$hal" --framework .work/UniXNU \
+  --macos-addon "$BASE_ADDON" "$OUTPUT_ADDON"
+python3 scripts/build-tb710fu-audio-hal.py "$hal" --verify-addon "$OUTPUT_ADDON"
+```
+
+The two addon commands reuse the signed files without re-signing. The builder
+calls UniXNU's `scripts/addon-add-dir.py` and reads back the result before
+publishing it. Repeat `--verify-addon` on the final NGPUADD2 file if it changes
+later. The only HAL entries are under
+`Library/Audio/Plug-Ins/HAL/Tb710fuAudio.driver/`.
+
+| Relative file | Mode |
+| --- | --- |
+| `Contents/Info.plist` | `0644` |
+| `Contents/MacOS/Tb710fuAudio` | `0755` |
+| `Contents/_CodeSignature/CodeResources` | `0644` |
+
+With `gpu-addon=1`, macOS 27 installs the `Library/` prefix directly under
+`/Library/`. The old `audio/` prefix goes to `/private/var/ngpu/audio` and
+relies on an iPadOS mount. If the base contains that old HAL, rebuild the
+base without it. Verification rejects misplaced, duplicate or changed files.
+
+Use the executable CDHash from this build's `trust.json` in the matching trust
+cache. Keep that receipt outside the addon. On macOS the tool checks the
+signature, its 4 KiB page size and the CDHash. Current receipts also allow
+offline file and mode comparison on other hosts. Older two-field receipts
+require `codesign`. Verification covers the packaged HAL only. After boot,
+check that CoreAudio discovers the device and that playback completions
+advance during a stream. The boot installer can restore the packaged version
+over local changes.
+
+Run `python3 tests/test_tb710fu_audio_hal.py` for the offline packaging checks.
 
 ## Boot arguments
 

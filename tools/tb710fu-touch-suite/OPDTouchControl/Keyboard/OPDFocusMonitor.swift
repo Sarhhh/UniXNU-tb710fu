@@ -11,36 +11,6 @@ import Carbon
 import Foundation
 import QuartzCore
 
-enum OPDInputContextKind: Int, Equatable, Sendable {
-    case normal = 0
-    case url = 1
-    case email = 2
-    case search = 3
-    case password = 4
-    case terminal = 5
-    case messaging = 6
-
-    var returnKeyLabel: String {
-        switch self {
-        case .url:       return "前往"
-        case .search:    return "搜索"
-        case .messaging: return "发送"
-        case .password, .email: return "完成"
-        case .terminal, .normal: return "换行"
-        }
-    }
-
-    var returnKeySymbol: String {
-        switch self {
-        case .url:       return "arrow.right"
-        case .search:    return "magnifyingglass"
-        case .messaging: return "paperplane.fill"
-        case .password, .email: return "checkmark"
-        case .terminal, .normal: return "return"
-        }
-    }
-}
-
 @available(macOS 26.0, *)
 struct OPDFocusPerfContext {
     let trigger: String
@@ -76,6 +46,11 @@ final class OPDFocusMonitor {
     private var activePID: pid_t = 0
     private var observer: AXObserver?
     private var observedApp: AXUIElement?
+    // AXObserver registration can wait for another process. Keep registration
+    // ordered without parking the UI or the queue that answers tap probes.
+    private let observerQueue = DispatchQueue(label: "org.unixnu.opdtouch.axobserver", qos: .userInitiated)
+    private var observerInstall: DispatchWorkItem?
+    private var observerRevision: UInt64 = 0
     private let systemWideElement: AXUIElement = AXUIElementCreateSystemWide()
     // Stage 1 (P0): Dedicated high-priority serial background queue for all AXUIElement Mach IPC
     // so slow foreground apps (Electron/Safari/etc.) NEVER stall @MainActor / 120 Hz UI rendering!
@@ -300,7 +275,10 @@ final class OPDFocusMonitor {
             let ended = ev.touches(matching: .ended, in: nil)
             let loc = NSEvent.mouseLocation
             let tNow = ev.timestamp
-            if !began.isEmpty && ev.touches(matching: .touching, in: nil).count == 1 {
+            if !ev.touches(matching: .cancelled, in: nil).isEmpty ||
+               (!began.isEmpty && ev.touches(matching: .touching, in: nil).count > 1) {
+                Task { @MainActor [weak self] in self?.cancelTouchTap() }
+            } else if !began.isEmpty && ev.touches(matching: .touching, in: nil).count == 1 {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     if self.debugLogging {
@@ -323,15 +301,19 @@ final class OPDFocusMonitor {
             }
         }
 
-        // 1c) Zero-TCC kernel TouchScreen HID edge observer (0x27c6:0x9966): in macOS 27
+        // 1c) Kernel touchscreen HID edge observer (0x17ef:0x0001): in macOS 27
         //     kModeTouch, global NSEvent monitors do NOT receive direct-touch events consumed
         //     by other apps/sheets. Observing 0->1 / 1->0 transitions straight from our driver
         //     guarantees reliable double-tap summoning across ALL apps (0 CPU while dragging).
+        bridge?.onTouchScreenCancel = { [weak self] in
+            Task { @MainActor [weak self] in self?.cancelTouchTap() }
+        }
         bridge?.onTouchScreenEdge = { [weak self] isDown, normX, normY in
             let tNow = CACurrentMediaTime()
             Task { @MainActor [weak self] in
-                guard let self, tNow > self.lastSessionChange, let scr = (NSScreen.screens.first ?? NSScreen.main)?.frame else { return }
-                let loc = NSPoint(x: normX * scr.width, y: scr.height - normY * scr.height)
+                guard let self, tNow > self.lastSessionChange, !self.isSessionScreenLocked(),
+                      let scr = opdBuiltinNSScreen()?.frame else { return }
+                let loc = opdTouchPosition(x: normX, y: normY, screen: scr)
                 if isDown {
                     if self.debugLogging {
                         opdKbdPerfLog(String(format: "[kbd-focus] hidTouch down loc=(%.0f,%.0f) dt=%.3f", loc.x, loc.y, tNow - self.lastTouchOrMouseDownTime))
@@ -395,6 +377,8 @@ final class OPDFocusMonitor {
     func stop() {
         guard isStarted else { return }
         isStarted = false
+        evalGeneration &+= 1
+        doubleTapGeneration &+= 1
         stopSecureInputWatcher()
         cancelPendingDebounces()
         detachObserver()
@@ -418,6 +402,7 @@ final class OPDFocusMonitor {
             directTouchMonitor = nil
         }
         bridge?.onTouchScreenEdge = nil
+        bridge?.onTouchScreenCancel = nil
         doubleTapDetector.reset()
         pendingDoubleTapUpCheck = false
     }
@@ -476,6 +461,12 @@ final class OPDFocusMonitor {
         awaitingNewClickSequence = true
         pendingDoubleTapIsLocal = false
         lastTapScreenLoc = nil
+        lastFocusedElement = nil
+        lastFocusedPID = 0
+        currentFocusedHash = 0
+        lastFocusedFrameInScreen = .zero
+        lastInputContextKind = .normal
+        lastTapDownTime = 0
         lastTouchOrMouseDownTime = -1
         lastHidTouchDownTime = -1
         openedBySecureInput = false
@@ -491,13 +482,26 @@ final class OPDFocusMonitor {
     }
 
     func deferKeyboardUnlock() {
-        unlockWhileInactive = true
+        // Direct fast user switching may not send screenIsLocked at all.
+        unlockWhileInactive = notifiedScreenLocked
+    }
+
+    func desktopSessionResigned() {
+        // Reject pending focus results even when FUS preceded the lock notification.
+        invalidateSessionRequests()
     }
 
     func desktopSessionBecameActive() {
+        invalidateSessionRequests()
+        wasSecureInputActive = IsSecureEventInputEnabled()
+        reconcileConsoleUnlock()
+    }
+
+    private func reconcileConsoleUnlock() {
         // A user switch can deliver screenIsUnlocked before this Aqua
         // session owns the console. Never clear a lock just on activation.
-        guard notifiedScreenLocked, let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+        guard notifiedScreenLocked else { unlockWhileInactive = false; return }
+        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any],
               session[kCGSessionOnConsoleKey as String] as? Bool == true else { return }
         let key = "CGSSessionScreenIsLocked"
         if let locked = session[key] as? Bool {
@@ -511,8 +515,11 @@ final class OPDFocusMonitor {
         guard geteuid() >= 500 else { return false }
         if notifiedScreenLocked { return true }
         guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else {
-            return false
+            return true
         }
+        // Fast user switching can take this session off console without
+        // ever setting the normal lock flag. Do not activate a desktop panel.
+        guard dict[kCGSessionOnConsoleKey as String] as? Bool == true else { return true }
         return (dict["CGSSessionScreenIsLocked"] as? Bool) == true
             || (dict["CGSSessionScreenIsLocked"] as? Int) == 1
     }
@@ -521,10 +528,18 @@ final class OPDFocusMonitor {
     /// pops keyboard on Secure Event Input rising edge (false -> true) and auto-hides when
     /// the password prompt closes (true -> false).
     private func checkSecureInputTransition(trigger: String) {
-        if unlockWhileInactive { desktopSessionBecameActive() }
+        if unlockWhileInactive { reconcileConsoleUnlock() }
         let nowSecure = IsSecureEventInputEnabled()
         guard !notifiedScreenLocked else { return }
-        let locked = nowSecure && isSessionScreenLocked()
+        // An unreadable or switched-out session blocks desktop UI. It is
+        // never a positive signal to initiate another user switch.
+        var locked = false
+        if nowSecure, geteuid() >= 500 {
+            guard let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+                  session[kCGSessionOnConsoleKey as String] as? Bool == true else { return }
+            locked = (session["CGSSessionScreenIsLocked"] as? Bool) == true
+                || (session["CGSSessionScreenIsLocked"] as? Int) == 1
+        }
         let prevLocked = wasScreenLocked
         wasScreenLocked = locked
         // If native LockScreen (e.g. Ctrl+Cmd+Q) is active, notify on rising edge ONLY
@@ -588,8 +603,16 @@ final class OPDFocusMonitor {
     }
 
     private func handleFrontAppChanged(pid: pid_t) {
+        guard isStarted else { return }
         let myPID = ProcessInfo.processInfo.processIdentifier
-        if pid == 0 || pid == myPID { return }
+        if pid == 0 || pid == myPID {
+            evalGeneration &+= 1
+            detachObserver()
+            lastFocusedPID = 0
+            lastFocusedElement = nil
+            lastFocusedFrameInScreen = .zero
+            return
+        }
 
         guard let kbd = keyboard, kbd.autoPopupEnabled else {
             detachObserver()
@@ -605,68 +628,84 @@ final class OPDFocusMonitor {
             suppressedElementHash = 0
         }
 
-        // Fast path: query focused element FIRST so keyboard pops immediately
-        // instead of waiting behind synchronous AXObserverAddNotification Mach IPCs.
-        let foundEditable = evaluateFocusedElement(for: pid, trigger: "activate", allowHide: true)
+        evaluateFocusedElementAsync(for: pid, trigger: "activate", allowHide: true)
 
         // activePID also identifies the fallback AX target when attachment fails.
         // Retry missing desktop subscriptions here, never on each tap or drag.
-        if switched || (observer == nil && isUnlockedDesktop) {
+        if switched || (observer == nil && observerInstall == nil && isUnlockedDesktop) {
             attachObserver(to: pid)
-        }
-
-        // If app activation raced ahead of the click landing in the text field,
-        // perform one short 40 ms follow-up check so popup never stalls.
-        if !foundEditable && !kbd.isVisible {
-            scheduleShortFollowupCheck()
         }
     }
 
     private func attachObserver(to pid: pid_t) {
         detachObserver()
         activePID = pid
-        var obs: AXObserver?
-        let refcon = Unmanaged.passUnretained(self).toOpaque()
-        let err = AXObserverCreate(pid, { _, element, notif, refcon in
-            guard let refcon else { return }
-            let monitor = Unmanaged<OPDFocusMonitor>.fromOpaque(refcon).takeUnretainedValue()
-            let notifName = notif as String
-            let elemCopy = element
-            // AXObserver source is scheduled on CFRunLoopGetMain(), so invoke directly
-            // on the main thread with zero Task deferral hops.
-            MainActor.assumeIsolated {
-                monitor.handleAXNotification(name: notifName, element: elemCopy)
+        let revision = observerRevision
+        let queue = observerQueue
+        let install = DispatchWorkItem { @Sendable [weak self] in
+            guard let self else { return }
+            var created: AXObserver?
+            let err = AXObserverCreate(pid, { observer, element, notif, refcon in
+                guard let refcon else { return }
+                // Only installed sources are scheduled, and only on the main run loop.
+                let monitor = Unmanaged<OPDFocusMonitor>.fromOpaque(refcon).takeUnretainedValue()
+                MainActor.assumeIsolated {
+                    guard monitor.observer === observer else { return }
+                    monitor.handleAXNotification(name: notif as String, element: element)
+                }
+            }, &created)
+            guard err == .success, let obs = created else {
+                DispatchQueue.main.async {
+                    guard self.observerRevision == revision else { return }
+                    self.observerInstall = nil
+                }
+                return
             }
-        }, &obs)
+            let app = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(app, 0.08)
+            let refcon = Unmanaged.passUnretained(self).toOpaque()
+            let focusStatus = AXObserverAddNotification(obs, app, kAXFocusedUIElementChangedNotification as CFString, refcon)
+            let windowStatus = AXObserverAddNotification(obs, app, kAXFocusedWindowChangedNotification as CFString, refcon)
+            DispatchQueue.main.async {
+                guard self.observerRevision == revision, self.isStarted else {
+                    queue.async { Self.unregister(obs, from: app) }
+                    return
+                }
+                self.observerInstall = nil
+                // Keep the PID for the tap fallback. A failed registration can
+                // be retried at the next activation, never on every touch.
+                if focusStatus != .success && windowStatus != .success { return }
+                self.observer = obs
+                self.observedApp = app
+                CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .commonModes)
+            }
+        }
+        observerInstall = install
+        queue.async(execute: install)
+    }
 
-        guard err == .success, let obs else { return }
-        let appElem = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(appElem, 0.08)
-        let focusStatus = AXObserverAddNotification(obs, appElem, kAXFocusedUIElementChangedNotification as CFString, refcon)
-        let windowStatus = AXObserverAddNotification(obs, appElem, kAXFocusedWindowChangedNotification as CFString, refcon)
-        // Some apps support just one notification. Keep that subscription live.
-        if focusStatus != .success && windowStatus != .success && isUnlockedDesktop { return }
-        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .commonModes)
-
-        observer = obs
-        observedApp = appElem
+    private nonisolated static func unregister(_ observer: AXObserver, from app: AXUIElement) {
+        AXObserverRemoveNotification(observer, app, kAXFocusedUIElementChangedNotification as CFString)
+        AXObserverRemoveNotification(observer, app, kAXFocusedWindowChangedNotification as CFString)
     }
 
     private func detachObserver() {
+        observerRevision &+= 1
+        observerInstall?.cancel()
+        observerInstall = nil
         if let obs = observer {
-            if let appElem = observedApp {
-                AXObserverRemoveNotification(obs, appElem, kAXFocusedUIElementChangedNotification as CFString)
-                AXObserverRemoveNotification(obs, appElem, kAXFocusedWindowChangedNotification as CFString)
-            }
             CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .commonModes)
             observer = nil
+            if let app = observedApp {
+                observerQueue.async { Self.unregister(obs, from: app) }
+            }
         }
         observedApp = nil
         activePID = 0
     }
 
     private func handleAXNotification(name: String, element: AXUIElement) {
-        guard let kbd = keyboard, kbd.autoPopupEnabled, AXIsProcessTrusted() else { return }
+        guard !isSessionScreenLocked(), let kbd = keyboard, kbd.autoPopupEnabled, AXIsProcessTrusted() else { return }
         let t0 = CACurrentMediaTime()
         if name == (kAXFocusedUIElementChangedNotification as String) {
             // If a non-activating overlay (e.g. Spotlight) currently owns keyboard focus,
@@ -727,12 +766,13 @@ final class OPDFocusMonitor {
             tapFollowupWork?.cancel()
             tapFollowupWork = nil
             cancelDoubleTapBurst()
+            let allowSelf = isLocal || fromHidTouch
             pendingDoubleTapUpCheck = !isLocal
-            pendingDoubleTapIsLocal = isLocal
-            evaluateDoubleTapShowAsync(at: loc, allowSelfPid: isLocal, isFollowup: false)
+            pendingDoubleTapIsLocal = allowSelf
+            evaluateDoubleTapShowAsync(at: loc, allowSelfPid: allowSelf, isFollowup: false)
             // Safety-net staggered burst: catches cross-app / WebKit / Electron / SwiftUI focus
             // shifts (and lazy AXManualAccessibility activation) that finalize after mouseDown.
-            scheduleDoubleTapBurst(at: loc, allowSelfPid: isLocal, delays: [0.055, 0.16, 0.32, 0.52])
+            scheduleDoubleTapBurst(at: loc, allowSelfPid: allowSelf, delays: [0.055, 0.16, 0.32, 0.52])
             return
         }
 
@@ -744,6 +784,18 @@ final class OPDFocusMonitor {
 
         guard !isLocal, kbd.autoPopupEnabled, !kbd.isVisible else { return }
         scheduleEarlyMouseDownCheck(at: loc)
+    }
+
+    private func cancelTouchTap() {
+        doubleTapDetector.reset()
+        pendingDoubleTapUpCheck = false
+        lastTapScreenLoc = nil
+        doubleTapGeneration &+= 1
+        cancelDoubleTapBurst()
+        mouseDownCheckWork?.cancel()
+        mouseDownCheckWork = nil
+        tapFollowupWork?.cancel()
+        tapFollowupWork = nil
     }
 
     private func cancelDoubleTapBurst() {
@@ -1075,11 +1127,6 @@ final class OPDFocusMonitor {
         }
     }
 
-    private func evaluateFocusedElement(for pid: pid_t, trigger: String, allowHide: Bool) -> Bool {
-        evaluateFocusedElementAsync(for: pid, trigger: trigger, allowHide: allowHide)
-        return false
-    }
-
     private func evaluateFocusedElementAsync(for pid: pid_t, trigger: String, allowHide: Bool) {
         evalGeneration &+= 1
         let gen = evalGeneration
@@ -1100,7 +1147,10 @@ final class OPDFocusMonitor {
             let res = Self.inspectElementOffMain(targetElem, pid: pid, tAxMs: tAxMs)
             Task { @MainActor [weak self] in
                 guard let self, self.evalGeneration == gen else { return }
-                _ = self.applyInspectionResult(res, trigger: trigger, tStart: t0, allowHide: allowHide)
+                let found = self.applyInspectionResult(res, trigger: trigger, tStart: t0, allowHide: allowHide)
+                if !found, trigger == "activate", self.keyboard?.isVisible == false {
+                    self.scheduleShortFollowupCheck()
+                }
             }
         }
     }
@@ -1386,15 +1436,23 @@ final class OPDFocusMonitor {
     /// `focusedFrame.minY >= keyboardFrame.maxY + 16pt` without stealing focus.
     func applyDockedWindowAvoidance(keyboardFrameAppKit: CGRect, focusedFrameAppKit: CGRect) {
         guard AXIsProcessTrusted(), let elem = lastFocusedElement,
-              let scr = NSScreen.screens.first ?? NSScreen.main else { return }
-        let primaryMaxY = scr.frame.maxY
+              let scr = opdBuiltinNSScreen(),
+              scr.frame.intersects(focusedFrameAppKit) else { return }
+        let primaryMaxY = NSScreen.screens.first?.frame.maxY ?? scr.frame.maxY
         let visibleAppKit = scr.visibleFrame
-        let pid = activePID
+        // A local double-tap may target OPD while an old external activation
+        // is still recorded. Never resize OPD during grouped Form expansion.
+        let pid = lastFocusedPID
+        guard opdCanAdjustFocusedWindow(active: activePID, focused: pid,
+                                        own: ProcessInfo.processInfo.processIdentifier) else { return }
         axQueue.async { [weak self] in
+            var owner: pid_t = 0
+            guard AXUIElementGetPid(elem, &owner) == .success, owner == pid else { return }
             var winRef: CFTypeRef?
             guard AXUIElementCopyAttributeValue(elem, kAXWindowAttribute as CFString, &winRef) == .success,
                   let wf = winRef, CFGetTypeID(wf) == AXUIElementGetTypeID() else { return }
             let winEl = wf as! AXUIElement
+            guard AXUIElementGetPid(winEl, &owner) == .success, owner == pid else { return }
             AXUIElementSetMessagingTimeout(winEl, 0.04)
 
             let role = Self.copyStringAttrStatic(winEl, attr: kAXRoleAttribute) ?? ""
@@ -1411,6 +1469,9 @@ final class OPDFocusMonitor {
             guard let curQuartz = Self.copyRectAttrStatic(winEl) else { return }
             let curAppKit = opdQuartzToAppKitRect(curQuartz, primaryScreenMaxY: primaryMaxY)
 
+            guard opdShouldAdaptWindowOnBuiltinRotation(
+                windowFrameAppKit: curAppKit, builtinScreenFrame: visibleAppKit
+            ) else { return }
             guard let plan = OPDViewportAvoidancePlanner.planDockedAvoidance(
                 windowFrame: curAppKit,
                 focusedFrame: focusedFrameAppKit,

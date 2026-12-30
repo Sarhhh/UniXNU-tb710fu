@@ -34,6 +34,8 @@ extern "C" void tb710fu_audio_meta_init(void) __asm__("__GLOBAL__sub_I_Tb710fuAu
 extern "C" void tb710fu_audio_start(void) __attribute__((weak_import));
 extern "C" void tb710fu_cpufreq_start(void) __attribute__((weak_import));
 extern "C" void tb710fu_watchdog_start(void) __attribute__((weak_import));
+extern "C" void hakios_fairplay_init(void) __attribute__((weak_import));
+extern "C" void minimal_appleacm_probe(void) __attribute__((weak_import));
 extern "C" void tb710fu_ethernet_probe(void) __attribute__((weak_import));
 extern "C" void tb710fu_wifi_probe(void) __attribute__((weak_import));
 extern "C" void tb710fu_bluetooth_probe(void) __attribute__((weak_import));
@@ -336,13 +338,23 @@ extern "C" void native_tb710fu_services_start(void)
             aks->setProperty("NativeSandboxGrantProcess",
                              "contextstored,ContextStoreAgen,linkd,securityd,trustd,airportd,"
                              "bluetoothd,wifip2pd,audiomxd,pboard,LockScreen,gamecontrollerd,"
-                             "appstored,storeaccountd,storedownloadd,akd,accountsd,amsaccountsd,"
-                             "amsengagementd,commerce,nsurlsessiond,App Store,cloudd,fairplayd,"
-                             "installd,secd");
+                             "appstored,storeaccountd,storedownloadd,appstoreagent,appinstalld,"
+                             "akd,accountsd,appleaccountd,amsaccountsd,amsengagementd,commerce,"
+                             "nsurlsessiond,App Store,cloudd,cdpd,apsd,fairplayd,fairplaydeviceid,"
+                             "adid,installd,secd,opendirectoryd,coreauthd,coreautha,authd,syspolicyd,"
+                             "mobileactivation");
         }
         printf("TB710FU Services: AppleKeyStore %s\n", step ? step : "started");
     } else {
         printf("TB710FU Services: AppleKeyStore alloc failed\n");
+    }
+
+    if (minimal_appleacm_probe) {
+        minimal_appleacm_probe();
+    }
+
+    if (hakios_fairplay_init) {
+        hakios_fairplay_init();
     }
 
     if (aesParentOk) {

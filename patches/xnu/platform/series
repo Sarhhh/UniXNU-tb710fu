@@ -40,3 +40,6 @@
 0050-tb710fu-edge-focal-prime-isolation.patch
 0051-tb710fu-release-fastpath-trims.patch
 0047-tb710fu-locationd-state-deadlock.patch
+0052-tb710fu-csr-and-fairplay.patch
+0053-tb710fu-exec-inject.patch
+0054-tb710fu-rtc-utc-provider.patch

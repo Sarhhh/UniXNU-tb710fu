@@ -103,6 +103,10 @@ def main():
     if not cpp_record_path.is_file():
         raise SystemExit(f'Missing compile record: {cpp_record_path}')
     cpp_record = json.loads(cpp_record_path.read_text().strip().rstrip(','))
+    bsd_c_record_path = records / 'bsd/DEVELOPMENT/bsd_init.o.json'
+    if not bsd_c_record_path.is_file():
+        raise SystemExit(f'Missing BSD C compile record: {bsd_c_record_path}')
+    bsd_c_record = json.loads(bsd_c_record_path.read_text().strip().rstrip(','))
 
     adapter = helper('tb710fu_ufs_adapter', device / 'scripts/build-tb710fu-ufs-adapter.py')
     target = helper('tb710fu_source_target', framework / 'scripts/kernel_target.py')
@@ -331,126 +335,24 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
         f'static const uint16_t tb710fu_eth_slot_diversity[{len(eth_slots)}] = {{ {eth_divs} }};\n'
     )
 
-    # Patch NativeKeyStoreEvents.cpp at build time (never editing the pinned submodule)
-    # with macOS 26C5035r AKS selector completion and per-user keybag handling (ported
-    # from UniXNU-caihong PadKeyStoreDeviceState.inc & PadKeyStoreConfiguration.inc).
-    orig_aks = (aks_dir / 'NativeKeyStoreEvents.cpp').read_text()
-    aks_noop_anchor = 'case 0: case 4: case 5: case 9: case 12: case 13: case 26: case 27: case 55: case 101: case 102: case kSelCacheFlow:'
-    aks_state_anchor = '        case kSelExtendedDeviceState: {\n            if (args->scalarInputCount > 1 || args->scalarOutputCount != 0) { rc = kIOReturnBadArgument; break; }\n'
-    aks_default_anchor = '        default: break;\n        }\n        native_aks_call(selector, (int32_t)rc);'
-    for label, anchor in (('noop', aks_noop_anchor), ('device_state', aks_state_anchor), ('default', aks_default_anchor)):
-        if orig_aks.count(anchor) != 1:
-            raise SystemExit(f'NativeKeyStoreEvents.cpp {label} anchor changed')
-    patched_aks = orig_aks.replace(
-        aks_noop_anchor,
-        'case 0: case 4: case 5: case 8: case 9: case 12: case 13: case 26: case 27: case 32: case 55: case 100: case 101: case kSelCacheFlow:',
-        1,
-    ).replace(
-        aks_state_anchor,
-        '        case kSelExtendedDeviceState: {\n'
-        '            if (args->scalarInputCount > 1 || args->scalarOutputCount != 0) { rc = kIOReturnBadArgument; break; }\n'
-        '            if (args->scalarInputCount == 1 && args->scalarInput) {\n'
-        '                const int32_t handle = static_cast<int32_t>(args->scalarInput[0]);\n'
-        '                if (handle != 0 && handle != -2 && handle != -3) {\n'
-        '                    rc = kIOReturnNotFound;\n'
-        '                    break;\n'
-        '                }\n'
-        '            }\n',
-        1,
-    ).replace(
-        aks_default_anchor,
-        '        case 31: {\n'
-        '            if (args->scalarInputCount != 1 || !args->scalarInput || args->scalarOutputCount != 0 ||\n'
-        '                args->structureInputSize != 0 || args->structureInputDescriptor) {\n'
-        '                rc = kIOReturnBadArgument;\n'
-        '                break;\n'
-        '            }\n'
-        '            /* DER SET { SEQUENCE { UTF8String "gp", INTEGER 0 } }\n'
-        '             * MobileKeyBag maps wire key "gp" to kMKBConfigGracePeriod ("GracePeriod");\n'
-        '             * an empty SET causes LockScreen.appex fetchDeviceGracePeriod() to trap. */\n'
-        '            static constexpr uint8_t defaultCfg[] = {\n'
-        '                0x31, 0x09,\n'
-        '                0x30, 0x07,\n'
-        '                0x0c, 0x02, \'g\', \'p\',\n'
-        '                0x02, 0x01, 0x00,\n'
-        '            };\n'
-        '            rc = writeOutput(args, defaultCfg, sizeof(defaultCfg));\n'
-        '            break;\n'
-        '        }\n'
-        '        case 102:\n'
-        '            __atomic_store_n(&sNotifyStateArmed, 1u, __ATOMIC_RELEASE);\n'
-        '            args->scalarOutputCount = 0;\n'
-        '            rc = kIOReturnSuccess;\n'
-        '            break;\n'
-        '        case 103:\n'
-        '            if (args->scalarOutputCount < 1 || !args->scalarOutput) { rc = kIOReturnBadArgument; break; }\n'
-        '            args->scalarOutput[0] = __atomic_load_n(&sNotifyStateArmed, __ATOMIC_ACQUIRE);\n'
-        '            args->scalarOutputCount = 1;\n'
-        '            rc = kIOReturnSuccess;\n'
-        '            break;\n'
-        '        case 107:\n'
-        '            if (args->scalarInputCount != 0 || args->scalarOutputCount != 1 || !args->scalarOutput) { rc = kIOReturnBadArgument; break; }\n'
-        '            args->scalarOutput[0] = 0;\n'
-        '            rc = kIOReturnSuccess;\n'
-        '            break;\n'
-        '        default: break;\n'
-        '        }\n'
-        '        native_aks_call(selector, (int32_t)rc);',
-        1,
-    )
-    # Wire the out-of-line structure output descriptor around the copy.
-    #
-    # IOUserClient::is_io_connect_method() builds this descriptor with
-    #   IOMemoryDescriptor::withAddressRange(ool_output, *ool_output_size, kIODirectionIn, current_task())
-    # so it is a kIOMemoryTypeVirtual descriptor over the *calling task's* memory and carries
-    # kIOMemoryAsReference. Only kernel_task descriptors get kIOMemoryAutoPrepare
-    # (IOGeneralMemoryDescriptor::initWithRanges); a user task's descriptor therefore arrives with
-    # _wireCount == 0. IOMemoryDescriptor::writeBytes() resolves segments through
-    # getPhysicalSegment(kIOMemoryMapperNone), which reaches
-    # IOGeneralMemoryDescriptor::dmaCommandOperation() and panics there with
-    # "IOGMD: not wired for the IODMACommand". The header contract for writeBytes is explicit that
-    # the descriptor must already be prepared, so prepare/complete it here and honour both results.
-    aks_writeout_anchor = (
-        '    if (args->structureOutputDescriptor) {\n'
-        '        if (n > args->structureOutputDescriptor->getLength()) return kIOReturnNoSpace;\n'
-        '        args->structureOutputDescriptor->writeBytes(0, data, n);\n'
-        '        args->structureOutputDescriptorSize = (uint32_t)n;\n'
-        '        return kIOReturnSuccess;\n'
-        '    }\n'
-    )
-    if patched_aks.count(aks_writeout_anchor) != 1:
-        raise SystemExit('NativeKeyStoreEvents.cpp writeOutput anchor changed')
-    patched_aks = patched_aks.replace(
-        aks_writeout_anchor,
-        '    if (args->structureOutputDescriptor) {\n'
-        '        if (n > args->structureOutputDescriptor->getLength()) return kIOReturnNoSpace;\n'
-        '        IOReturn wireResult = args->structureOutputDescriptor->prepare(kIODirectionIn);\n'
-        '        if (wireResult != kIOReturnSuccess) return wireResult;\n'
-        '        IOByteCount wrote = args->structureOutputDescriptor->writeBytes(0, data, n);\n'
-        '        args->structureOutputDescriptor->complete(kIODirectionIn);\n'
-        '        if (wrote != n) return kIOReturnNoSpace;\n'
-        '        args->structureOutputDescriptorSize = (uint32_t)n;\n'
-        '        return kIOReturnSuccess;\n'
-        '    }\n',
-        1,
-    )
+    # Use vendored UniXNU/AppleKeyStoreState @ 25b0619 (#13: per-user keybag,
+    # aks-user-notfound, aks-keybag=1, DER SEQUENCE sel 74/76/84, sel 42/105).
+    aks_src_dir = device / 'package/Tb710fuAppleKeyStore'
+    gen_aks = aks_src_dir / 'NativeKeyStoreEvents.cpp'
+    if not gen_aks.is_file():
+        raise SystemExit(f'Missing vendored AppleKeyStoreState source: {gen_aks}')
 
-    aks_cls_anchor = 'class AppleKeyStoreUserClient final : public IOUserClient {'
-    if patched_aks.count(aks_cls_anchor) != 1:
-        raise SystemExit('NativeKeyStoreEvents.cpp class anchor changed')
-    patched_aks = patched_aks.replace(
-        aks_cls_anchor,
-        'static uint32_t sNotifyStateArmed = 0;\n' + aks_cls_anchor,
-        1,
-    )
-    gen_aks = output / 'NativeKeyStoreEvents.cpp'
-    gen_aks.write_text(patched_aks)
-
-    includes = [output, aks_dir, aes_dir, tree / '.cache/xnu-work/osfmk', tree / '.cache/xnu-work/libkern']
+    includes = [output, aks_src_dir, aes_dir, device / 'package/Tb710fuFairPlay',
+                device / 'package/Tb710fuMinimalACM',
+                tree / '.cache/xnu-work/osfmk', tree / '.cache/xnu-work/libkern',
+                tree / '.cache/xnu-work/bsd']
     sources = [
-        (gen_aks, []),
+        (gen_aks, ['-DXNU_TARGET_OS_OSX=1']),
         (gen_aes, ['-DNATIVE_AES_DARWIN26=1']),
-        (device / 'package/AppleKeyStoreHooks.cpp', []),
+        (device / 'package/AppleKeyStoreHooks.cpp', ['-DXNU_TARGET_OS_OSX=1']),
+        (device / 'package/Tb710fuMinimalACM/MinimalAppleACM.cpp', []),
+        (device / 'package/Tb710fuMinimalACM/MinimalAppleACMProbe.cpp', []),
+        (device / 'package/Tb710fuMinimalACM/MinimalAppleACMRegistry.c', ['-mgeneral-regs-only']),
         (device / 'package/Tb710fuEthernet.cpp', []),
         (device / 'package/Tb710fuCpuFreq.cpp', []),
         (device / 'package/Tb710fuWatchdog.cpp', []),
@@ -459,20 +361,22 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
         (device / 'package/Tb710fuIris/Tb710fuIrisClock.cpp', []),
         (device / 'package/Tb710fuIris/Tb710fuIrisHfi.cpp', []),
         (device / 'package/Tb710fuIris/Tb710fuIrisSmmu.cpp', []),
+        (device / 'package/Tb710fuFairPlay/hakios_fairplay.c', ['-mgeneral-regs-only']),
         (device / 'package/Macos27Services.cpp', []),
     ]
     objects = []
     for path, extra_flags in sources:
         obj = output / (path.stem + '.o')
-        command = adapter.compile_command(cpp_record, path, obj, includes, extra_flags)
+        rec = bsd_c_record if path.suffix == '.c' else cpp_record
+        command = adapter.compile_command(rec, path, obj, includes, extra_flags)
         command = ['--target=arm64e-apple-ios27.0' if v.startswith('--target=') else v for v in command]
-        result = subprocess.run(command, cwd=cpp_record['directory'], text=True,
+        result = subprocess.run(command, cwd=rec['directory'], text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         (output / (path.stem + '.log')).write_text(result.stdout)
         if result.returncode:
             raise SystemExit(f'{path.name}:\n{result.stdout[-6000:]}')
         target.check_object(obj.read_bytes(), path.name)
-        if path.name in ('NativeKeyStoreEvents.cpp', 'NativeAES.cpp'):
+        if path.name in ('NativeKeyStoreEvents.cpp', 'NativeAES.cpp', 'MinimalAppleACM.cpp'):
             init = '__GLOBAL__sub_I_' + path.name
             late = obj.with_suffix('.late.o')
             defer_constructor(obj, late, init)

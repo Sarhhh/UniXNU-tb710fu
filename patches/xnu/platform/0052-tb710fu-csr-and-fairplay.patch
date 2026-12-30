@@ -1,0 +1,55 @@
+Subject: [PATCH] tb710fu relaxed SIP boot-arg and apple_protect_pager fatal decrypt error
+
+1. In bsd/kern/kern_csr.c csr_bootstrap(): allow relaxing SIP via boot-arg
+   tb710fu-csr=<mask>, and default to 0x77 (CSR_ALLOW_UNTRUSTED_KEXTS |
+   CSR_ALLOW_UNRESTRICTED_FS | CSR_ALLOW_TASK_FOR_PID |
+   CSR_ALLOW_UNRESTRICTED_DTRACE | CSR_ALLOW_UNRESTRICTED_NVRAM) when
+   no-lc=1 is set and no device-tree lp-sip0 override is present (pass
+   tb710fu-csr=0 to keep strict SIP).
+2. In osfmk/vm/vm_apple_protect.c: honor KERN_MEMORY_ERROR as a fatal fault
+   (SIGBUS) instead of entering an infinite KERN_ABORTED retry loop when
+   /dev/hakios_fp page decryption reports a fatal mismatch.
+
+Origin-Commit: GIT-LINCC/nx789j-hakios-ios26@64426ec1 (vm-apple-protect-decrypt-err.patch)
+Upstream-Ref: UniXNU/UniXNU@0c1bac3d51a3009dca1708b15a5198f4b43d057a
+
+diff --git a/bsd/kern/kern_csr.c b/bsd/kern/kern_csr.c
+index 1111111..2222222 100644
+--- a/bsd/kern/kern_csr.c
++++ b/bsd/kern/kern_csr.c
+@@ -225,6 +225,18 @@ csr_bootstrap(void)
+ 	} else {
+ 		csr_config &= ~CSR_ALLOW_UNAUTHENTICATED_ROOT;
+ 	}
++
++	uint32_t tb_csr = 0;
++	uint32_t tb_nolc = 0;
++	if (PE_parse_boot_argn("tb710fu-csr", &tb_csr, sizeof(tb_csr))) {
++		csr_config = tb_csr & (CSR_VALID_FLAGS & ~CSR_ALLOW_APPLE_INTERNAL);
++	} else if ((csr_config & ~CSR_ALLOW_UNAUTHENTICATED_ROOT) == 0 &&
++	    PE_parse_boot_argn("no-lc", &tb_nolc, sizeof(tb_nolc)) &&
++	    tb_nolc != 0) {
++		csr_config |= (CSR_ALLOW_UNTRUSTED_KEXTS | CSR_ALLOW_UNRESTRICTED_FS |
++		    CSR_ALLOW_TASK_FOR_PID | CSR_ALLOW_UNRESTRICTED_DTRACE |
++		    CSR_ALLOW_UNRESTRICTED_NVRAM);
++	}
+ }
+ STARTUP(TUNABLES, STARTUP_RANK_FIRST, csr_bootstrap);
+ 
+diff --git a/osfmk/vm/vm_apple_protect.c b/osfmk/vm/vm_apple_protect.c
+index 3333333..4444444 100644
+--- a/osfmk/vm/vm_apple_protect.c
++++ b/osfmk/vm/vm_apple_protect.c
+@@ -631,9 +631,10 @@ apple_protect_pager_data_request(
+ 		}
+ 		if (ret) {
+ 			/*
+-			 * Decryption failed.  Abort the fault.
++			 * Decryption failed.  Honor KERN_MEMORY_ERROR as a fatal fault
++			 * (SIGBUS) instead of entering an infinite KERN_ABORTED retry loop.
+ 			 */
+-			retval = KERN_ABORTED;
++			retval = (ret == KERN_MEMORY_ERROR) ? KERN_MEMORY_ERROR : KERN_ABORTED;
+ 		}
+ 
+ 		assert(VM_PAGE_OBJECT(src_page) == src_page_object);

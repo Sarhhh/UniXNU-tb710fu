@@ -34,7 +34,9 @@
 #include <sys/errno.h>
 #include <sys/kern_control.h>
 #include <sys/kpi_mbuf.h>
+#include <sys/sysctl.h>
 
+#include "Tb710fuWifiAttach.h"
 #include "Tb710fuWifiBoard.h"
 #include "Tb710fuWifiFirmware.h"
 #include "Tb710fuWifiMhi.h"
@@ -49,7 +51,7 @@ extern "C" void tb710fu_wifi_net_start_mac(const uint8_t mac[6]);
 extern "C" void tb710fu_wifi_net_set_link(int up, uint64_t baud);
 extern "C" void tb710fu_wifi_net_rx(const uint8_t *eth, size_t len);
 extern "C" bool tb710fu_backlight_is_off(void);
-extern "C" void sheng_wifi_net_start(const uint8_t mac[6]);
+extern "C" bool sheng_wifi_net_start(const uint8_t mac[6]);
 extern "C" void sheng_wifi_system_power(bool awake);
 extern "C" void _disable_preemption(void);
 extern "C" void _enable_preemption(void);
@@ -68,6 +70,57 @@ extern "C" char native_tb710fu_wifi_text[256];
  * [14] port_debug1, [15] net interface attached. */
 volatile int32_t native_tb710fu_wifi_stats[16];
 char native_tb710fu_wifi_text[256];
+
+static int wifi_region_status(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    nw_region_status s = {};
+    nw_wifi_region_get(&s);
+    char text[192];
+    int len = snprintf(text, sizeof(text), "v2 %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u",
+                       s.applied, s.learned, s.requested, s.phase, s.active5, s.passive5,
+                       s.upper_mask, s.cooldown, s.linked, s.preference, s.observed,
+                       s.target, s.source, s.rejection, s.last_table, s.capabilities);
+    if (len < 0 || size_t(len) >= sizeof(text)) return EOVERFLOW;
+    return SYSCTL_OUT(req, text, size_t(len) + 1);
+}
+
+static int wifi_region_control(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+    nw_region_status s = {};
+    nw_wifi_region_get(&s);
+    int code = static_cast<int>(s.requested);
+    const int err = sysctl_handle_int(oid, &code, 0, req);
+    if (err || !req->newptr) return err;
+    if (code < 0 || code > 0xffff) return EINVAL;
+    if (s.phase == NW_REGION_OFFLINE) return ENETDOWN;
+    if (code && s.phase == NW_REGION_UNSUPPORTED) return ENOTSUP;
+    // Linux errno values do not all match Darwin. Never return them directly.
+    return nw_wifi_region_request(static_cast<unsigned>(code)) ? EBUSY : 0;
+}
+
+// The v1 control is a non-persistent scan request. Never reinterpret it as
+// permission to change the region. Bit 16 is a service startup replay.
+static int wifi_region_preference(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+    nw_region_status s = {};
+    nw_wifi_region_get(&s);
+    int code = static_cast<int>(s.preference);
+    const int err = sysctl_handle_int(oid, &code, 0, req);
+    if (err || !req->newptr) return err;
+    if (code < 0 || code > 0x1ffff) return EINVAL;
+    if ((code & 0xffff) && !(s.capabilities & 2U)) return ENOTSUP;
+    return nw_wifi_region_prefer(static_cast<unsigned>(code)) ? EBUSY : 0;
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_wifi_region_preference,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    nullptr, 0, wifi_region_preference, "I", "Board country preference, zero selects automatic");
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_wifi_region_status,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    nullptr, 0, wifi_region_status, "A", "TB710FU Wi-Fi regulatory snapshot");
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_wifi_region,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    nullptr, 0, wifi_region_control, "I", "Check expected area with native 11d, zero clears request");
 
 namespace {
 
@@ -1733,6 +1786,8 @@ int stageAth12k(uint32_t mode)
         printf("TB710FU Wifi: sleep notification registration failed\n");
 
     bool readyLogged = false;
+    Tb710fuWifiAttach attach = {};
+    uint8_t radioMac[6] = {};
     uint64_t nextReport = pNow() + 15000ull;
     for (;;) {
         const uint64_t ticket = wifiIdleTicket();
@@ -1763,8 +1818,8 @@ int stageAth12k(uint32_t mode)
                    st.channels, (unsigned)gMsiCount, (unsigned)gMsiBits);
             if (mode >= 4) {
                 tb710fu_wifi_net_start_mac(st.mac);
-                sheng_wifi_net_start(st.mac);
-                native_tb710fu_wifi_stats[0] = 5;
+                memcpy(radioMac, st.mac, sizeof radioMac);
+                tb710fu_wifi_attach_begin(&attach, pNow());
             }
             const int arc = nw_wifi_control_attach_scanner(&gCtrlSession);
             const int irc = (arc == NW_CONTROL_OK) ? sendCtrlRequest(NW_CONTROL_INFO) : arc;
@@ -1772,6 +1827,18 @@ int stageAth12k(uint32_t mode)
                    arc, (unsigned long long)gCtrlSession, irc);
         }
         const uint64_t now = pNow();
+        // Advance the radio between attempts. A slow network stack must not
+        // stall MHI/firmware events, scans, or the standby acknowledgement.
+        if (tb710fu_wifi_attach_due(&attach, now)) {
+            struct nw_wifi_status radio = {};
+            nw_wifi_status_get(&radio);
+            const bool active = radio.state != NW_STA_OFF && nw_wifi_stats.stage >= 4 &&
+                __atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE) == request;
+            if (tb710fu_wifi_attach_step(&attach, now, active, radioMac, sheng_wifi_net_start))
+                printf("TB710FU Wifi: en0 registration delayed, retrying every %u ms\n",
+                       (unsigned)TB_WIFI_ATTACH_SLOW_MS);
+            if (!attach.pending) native_tb710fu_wifi_stats[0] = 5;
+        }
         /* Unassociated scan retry, rate-limited by wifiScanRetryDue(). It is a
          * no-op until the first scan has been armed, and it disarms itself as
          * soon as the station associates or userspace takes the channel. */
@@ -1820,6 +1887,7 @@ int stageAth12k(uint32_t mode)
              * lx_pump(), so a longer board sleep coalesces those raises rather
              * than losing them. */
             if (nw_wifi_stats.stage < 4) waitMs = 1;
+            else if (idle.state != NW_STA_OFF) waitMs = tb710fu_wifi_attach_wait_ms(&attach, now, waitMs);
             /* Never spin faster than the old IOSleep(1) cadence. */
             if (!waitMs) waitMs = 1;
             wifiIdleWait(waitMs, ticket);

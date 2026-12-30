@@ -66,7 +66,43 @@ constexpr const ThermalPolicy &thermalPolicy(int mode) {
     return thermalPolicies[valid(mode) ? mode : Balanced];
 }
 
+// HFI counts the off entry. Never infer a high bin from a malformed count.
+constexpr unsigned gpuTableTop(unsigned count, unsigned maxLevel) {
+    return count > 1u && count - 1u <= maxLevel ? count - 1u : 1u;
+}
+
+constexpr unsigned gpuCeiling(unsigned top, bool extended) {
+    return !extended && top > 4u ? 4u : top;
+}
+
+// Apply after every request source, including diagnostic votes. Cooling
+// may lower the current vote but cannot ramp up within the hysteresis band.
+constexpr unsigned limitGpuVote(int mode, unsigned requested, unsigned current,
+                                unsigned ceiling, bool validSample, bool cooling, int temp) {
+    const auto &p = thermalPolicy(mode);
+    if (!validSample || temp >= p.gpuHardCoolTemp) return 1u;
+    unsigned limit = ceiling;
+    if (cooling || temp >= p.gpuCoolTemp) {
+        if (limit > p.gpuCoolCap) limit = p.gpuCoolCap;
+        if (limit > current) limit = current;
+    } else if (temp > p.gpuSoftTemp && limit > p.gpuSoftFloor) {
+        const unsigned span = static_cast<unsigned>(p.gpuCoolTemp - p.gpuSoftTemp);
+        const unsigned headroom = static_cast<unsigned>(p.gpuCoolTemp - temp);
+        limit = p.gpuSoftFloor + (limit - p.gpuSoftFloor) * headroom / span;
+    }
+    if (mode == Saver && limit > 8u) limit = 8u; // 680 MHz
+    return requested < limit ? requested : limit;
+}
+
 constexpr unsigned cpuQuietPm = 250, cpuTopPm = 720, cpuQuietFastTicks = 16;
+constexpr unsigned cpuIdlePm = 40;
+
+constexpr unsigned cpuDownHold(int mode, bool screenOff, bool fastPoll, bool d1Idle) {
+    if (screenOff) return 1u;
+    if (d1Idle) return 2u;
+    if (!fastPoll) return 3u;
+    return mode == Performance ? 12u : 7u;
+}
 
 // GPU DCVS publishes the sample separately from the last known temperature.
 // Invalid readings must revoke the extra vote without clearing existing caps.
@@ -88,6 +124,13 @@ struct CpuPeerThermal {
 // that edge only. A domain below cpuTopPm cannot itself be the >=800 pm peer.
 struct CpuDomainActivity {
     unsigned quietTicks;
+
+    // Six idle samples span 1.5 s with the panel dark. Release the temporary
+    // floor at the same <4% threshold already used for the shared APC1 rail.
+    bool holdFloor(unsigned domain, uint64_t busyPm, bool screenOff, bool fastPoll) const {
+        if (!domain || ((screenOff || domain == 1u) && busyPm < cpuIdlePm)) return false;
+        return quietTicks < (fastPoll ? cpuQuietFastTicks : 6u);
+    }
 
     unsigned update(int mode, unsigned domain, uint64_t busyPm, bool hotDomain,
                     bool screenOn, bool cooling) {
@@ -168,27 +211,61 @@ struct SubmitWindow {
     }
 };
 
-// Count consecutive busy samples across any performance domain (d1..d3) so a
-// genuine 1T compute workload that briefly migrates between X4 and A720 still
-// unlocks full L3 / DDR bandwidth, while 1-3 tick background spikes stay capped.
+// L3 and DDR follow a busy thread across performance domains. An extra CPU
+// vote requires a sustained load on one domain, even if the thread migrates.
 struct SustainedLoad {
+    static constexpr unsigned memorySamples = 2;
+    static constexpr unsigned peerSamples = 6;
     unsigned ticks[4];
     unsigned anyPTicks;
+
     bool update(const uint64_t busy[4]) {
-        bool hot = false;
-        uint64_t maxP = 0;
+        bool any = false;
         for (unsigned d = 1; d < 4; ++d) {
-            if (busy[d] > maxP) maxP = busy[d];
-            if (busy[d] < 800) ticks[d] = 0;
-            else if (ticks[d] < 2) ++ticks[d];
-            hot |= ticks[d] == 2;
+            if (busy[d] < 800) {
+                ticks[d] = 0;
+            } else {
+                any = true;
+                if (ticks[d] < peerSamples) ++ticks[d];
+            }
         }
-        if (maxP < 800) anyPTicks = 0;
-        else if (anyPTicks < 2) ++anyPTicks;
-        return hot || anyPTicks == 2;
+        if (!any) anyPTicks = 0;
+        else if (anyPTicks < memorySamples) ++anyPTicks;
+        return anyPTicks == memorySamples;
+    }
+
+    bool peerReady() const {
+        return ticks[1] == peerSamples || ticks[2] == peerSamples || ticks[3] == peerSamples;
+    }
+};
+// DCVS publishes the last completed interval. Readers never access MMIO.
+// Atomic payload and timestamp let them skip an in-progress replacement.
+struct GpuSample {
+    uint64_t stamp;
+    uint32_t packed;
+    void publish(uint64_t now, unsigned mhz, unsigned pct, int tempDeciC, bool valid) {
+        __atomic_store_n(&stamp, 0ull, __ATOMIC_RELAXED);
+        if (!valid || !now || !mhz || mhz > 4095 || pct > 100 ||
+            tempDeciC <= 0 || tempDeciC >= 1500) return;
+        const uint32_t word = mhz | (pct << 12) | (static_cast<unsigned>(tempDeciC) << 19);
+        __atomic_store_n(&packed, word, __ATOMIC_RELEASE);
+        __atomic_store_n(&stamp, now, __ATOMIC_RELEASE);
+    }
+
+    bool read(uint64_t now, uint64_t maxAge, unsigned &mhz, unsigned &pct, unsigned &tempDeciC) const {
+        const uint64_t t = __atomic_load_n(&stamp, __ATOMIC_ACQUIRE);
+        if (!t || t > now || now - t > maxAge) return false;
+        const uint32_t word = __atomic_load_n(&packed, __ATOMIC_ACQUIRE);
+        if (t != __atomic_load_n(&stamp, __ATOMIC_ACQUIRE)) return false;
+        mhz = word & 4095u;
+        pct = (word >> 12) & 127u;
+        tempDeciC = word >> 19;
+        return true;
     }
 };
 } // namespace TbPower
+
+extern const TbPower::GpuSample *tb710fu_dcvs_sample();
 
 extern "C" int tb710fu_power_mode(void);
 extern "C" bool tb710fu_a750_cpu_peer_ready(uint64_t now, uint64_t maxAge);

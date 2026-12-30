@@ -255,6 +255,10 @@ bool bb_read_byte(const I2cBus &b, uint8_t &out, bool sendAck)
 
 #include "Tb710fuPenDockIo.h"
 uint32_t gPenDockState;
+uint64_t gPenHallSample;
+// HCI reads only a six-octet comparison during a manual search. Do not
+// take the I2C lock, publish the device address, or keep it across sleep.
+uint64_t gPenSearchPeer;
 
 bool bb_xfer(I2cBus &b, uint8_t addr7, uint8_t reg, uint8_t &value, bool write)
 {
@@ -833,8 +837,35 @@ extern "C" void tb710fu_pen_dock_poll(uint64_t now_ms)
     IOLockLock(lock);
     gDock.tick(gDockIo, now_ms, tb710fu_pen_get() != 0,
                !__atomic_load_n(&gDockSleeping, __ATOMIC_ACQUIRE) && !tb710fu_backlight_is_off());
+    __atomic_store_n(&gPenSearchPeer, gDock.peerState(now_ms) ? gDock.peer : 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&gPenHallSample, gDock.hallSample(now_ms), __ATOMIC_RELEASE);
     __atomic_store_n(&gPenDockState, gDock.activity(), __ATOMIC_RELEASE);
     IOLockUnlock(lock);
+}
+
+extern "C" tb710fu_pen_dock_snapshot tb710fu_pen_dock_read(uint64_t now_ms)
+{
+    IOLock *lock = __atomic_load_n(&gDockLock, __ATOMIC_ACQUIRE);
+    if (!lock) return {-1, -1, 0, "unavailable", "not-ready", "unknown", -1, -1, 0};
+    IOLockLock(lock);
+    const auto result = gDock.snapshot(__atomic_load_n(&gPenHallSample, __ATOMIC_ACQUIRE), now_ms);
+    IOLockUnlock(lock);
+    return result;
+}
+
+// Called only for public LE advertising / connection addresses. Zero
+// means that there is no reliable comparison for this search.
+extern "C" int tb710fu_pen_dock_compare(const uint8_t *address, uint64_t now_ms)
+{
+    if (!address || !tb710fu_pen_pairing_get()) return 0;
+    const uint64_t hall = __atomic_load_n(&gPenHallSample, __ATOMIC_ACQUIRE);
+    int age = -1;
+    const int mask = Tb710fuPenDock::hallStatus(hall, now_ms, &age);
+    if (mask < 0) return 0;
+    const uint64_t peer = __atomic_load_n(&gPenSearchPeer, __ATOMIC_ACQUIRE);
+    const uint64_t tip = mask == 0 ? tb710fu_pen_search_tip() : 0;
+    if (hall != __atomic_load_n(&gPenHallSample, __ATOMIC_ACQUIRE)) return 0;
+    return Tb710fuPenDock::compareSearch(mask, peer, tip, address);
 }
 
 extern "C" uint32_t tb710fu_pen_dock_state(void)
@@ -848,6 +879,8 @@ extern "C" void tb710fu_pen_dock_off(void)
     if (!lock) return;
     IOLockLock(lock);
     gDock.tick(gDockIo, 0, false, !__atomic_load_n(&gDockSleeping, __ATOMIC_ACQUIRE));
+    __atomic_store_n(&gPenSearchPeer, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&gPenHallSample, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&gPenDockState, 0u, __ATOMIC_RELEASE);
     IOLockUnlock(lock);
 }

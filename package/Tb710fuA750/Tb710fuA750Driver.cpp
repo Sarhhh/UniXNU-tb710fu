@@ -371,6 +371,7 @@ uint32_t gGpuActiveOpps = 13u, gGpuSpeedBin = 0xffu;
 uint64_t gDcvsDisplayWaitMach = 0;
 int gDcvsTempDeciC = 0;
 TbPower::CpuPeerThermal gDcvsPeerThermal = {};
+TbPower::GpuSample gDcvsSample = {};
 uint32_t gDcvsBcl = 0;
 uint32_t gDcvsForceLevel = 0;
 uint32_t gDcvsPendingCtrl = 0; // 1=acd0, 2=bcl0
@@ -1023,8 +1024,6 @@ int stageGmuFirmwareAndHfi()
         snprintf(gRepHfi, sizeof(gRepHfi), "fail votes db=%u build=%u bin=%u", dbSt, buildSt, speedBin);
         return -8;
     }
-    gGpuActiveOpps = hfiCfg.gpu_count;
-
     if (!useStockDvfs) {
         hfiCfg.gpu_count = 5u; // Off + 4 conservative startup levels (231..422 MHz)
         memset(&hfiCfg.gpu[5], 0, sizeof(hfiCfg.gpu) - 5u * sizeof(hfiCfg.gpu[0]));
@@ -1034,6 +1033,8 @@ int stageGmuFirmwareAndHfi()
         hfiCfg.acd_stride = 0u;
         memset(hfiCfg.acd_data, 0, sizeof(hfiCfg.acd_data));
     }
+    // The worker must use the table actually sent to HFI, after truncation.
+    gGpuActiveOpps = hfiCfg.gpu_count;
     uint32_t payload[160] = {};
     size_t n = 0;
     payload[n++] = 0u;
@@ -1824,8 +1825,7 @@ void dcvsWorker(void *, wait_result_t)
 {
     constexpr uint32_t kBusyMask = 0x23b0eu, kCtrSel = 0x1f841u, kCtrEn = 0x1f840u, kBusyLo = 0x1f844u;
     constexpr unsigned kMaxTable = (sizeof(kTbGpuMHz) / sizeof(kTbGpuMHz[0])) - 1u;
-    const unsigned kTop = (gGpuActiveOpps > 1u && (gGpuActiveOpps - 1u) <= kMaxTable)
-                              ? (gGpuActiveOpps - 1u) : 12u;
+    const unsigned kTop = TbPower::gpuTableTop(gGpuActiveOpps, kMaxTable);
     constexpr unsigned kMediumLevel = 6u; // 578 MHz
     constexpr uint64_t kDownshiftNs = 120000000ull;
     IOMemoryMap *thermal = mapMmio(kTbGpuThermalBase, 0x100);
@@ -1854,7 +1854,7 @@ void dcvsWorker(void *, wait_result_t)
 
     unsigned stockDvfs = 0;
     PE_parse_boot_argn("gpu-stock-dvfs", &stockDvfs, sizeof(stockDvfs));
-    unsigned ceiling = 4u, level = 1u, ewmaPct = 0u, highTicks = 0u;
+    unsigned level = 1u, ewmaPct = 0u, highTicks = 0u;
     uint64_t prevTime = mach_absolute_time(), quietNs = 0, lastFenceTime = 0, highRateTime = 0;
     uint64_t downshiftNs = 0, tempAgeNs = 0;
     bool tempValid = true;
@@ -1884,7 +1884,6 @@ void dcvsWorker(void *, wait_result_t)
         const auto &thermalPol = TbPower::thermalPolicy(mode);
         const int kSoftTemp = thermalPol.gpuSoftTemp;
         const int kCoolTemp = thermalPol.gpuCoolTemp;
-        const int kHardCoolTemp = thermalPol.gpuHardCoolTemp;
         const int kResumeTemp = thermalPol.gpuResumeTemp;
         /* Sample all 8 TSENS registers every ~48 ms below soft taper approach, or
          * every tick once approaching thermal taper, cutting 120/144 Hz MMIO polling ~8x. */
@@ -1904,7 +1903,16 @@ void dcvsWorker(void *, wait_result_t)
             uint32_t hdr = 0, err = 0;
             const auto r = hfiExchange(11u, cmd, 3u, hdr, err);
             gDcvsBcl = (r == AdrenoHfiSuccess && !err) ? 1u : 2u;
-            if (gDcvsBcl == 1u) ceiling = kTop;
+        }
+        // Recompute the ceiling in the same tick as any BCL state change.
+        const uint32_t pendCtrl = __atomic_exchange_n(&gDcvsPendingCtrl, 0u, __ATOMIC_ACQ_REL);
+        if (pendCtrl == 1u || pendCtrl == 2u) {
+            const uint32_t feat = (pendCtrl == 1u) ? 12u : 11u;
+            const uint32_t cmd[3] = {feat, 0u, 0u};
+            uint32_t hdr = 0, err = 0;
+            const auto r = hfiExchange(11u, cmd, 3u, hdr, err);
+            printf("TB710FU A750: hfi_ctrl feat=%u en=0 rc=%u hdr=%08x err=%08x\n", feat, r, hdr, err);
+            if (pendCtrl == 2u && r == AdrenoHfiSuccess && !err) gDcvsBcl = 3u;
         }
         uint32_t curSub = 0, curRet = 0;
         if (native_adreno_fences(&curSub, &curRet) && curSub != prevSub) {
@@ -1934,8 +1942,8 @@ void dcvsWorker(void *, wait_result_t)
         }
         const bool screenOn = !tb710fu_backlight_is_off();
         const auto &policy = TbPower::policies[mode];
-        const bool saver = mode == TbPower::Saver;
-        const bool extended = (stockDvfs == 1u && ceiling == kTop);
+        const bool extended = stockDvfs == 1u && gDcvsBcl == 1u;
+        const unsigned ceiling = TbPower::gpuCeiling(kTop, extended);
         const auto timing = TbPower::gpuTiming(mode, screenOn, extended, cooling);
         const bool touchBoost = screenOn && touchAgeNs <= timing.touchNs;
         uint64_t displayWaitAgeNs = 1000000000ull;
@@ -1957,6 +1965,8 @@ void dcvsWorker(void *, wait_result_t)
         __atomic_store_n(&gDcvsEwmaBusy, ewmaPct, __ATOMIC_RELAXED);
         const bool activeRender = (pct >= 5u) || (ewmaPct >= 5u) || (fenceAgeNs <= 150000000ull);
         __atomic_store_n(&gDcvsActiveRender, activeRender ? 1u : 0u, __ATOMIC_RELAXED);
+        // The vote which applied during the measured interval, before the next decision.
+        gDcvsSample.publish(now, kTbGpuMHz[level], pct, temp, ok);
 
         // UI floors only apply with a lit panel and a successful BCL handshake.
         // Background compute still scales on real GPU busy time.
@@ -1989,8 +1999,6 @@ void dcvsWorker(void *, wait_result_t)
         const uint64_t downHoldNs = (mode == TbPower::Performance) ? 90000000ull : kDownshiftNs;
         unsigned target = level;
         if (cooling) {
-            if (!ok || temp >= kHardCoolTemp) target = 1u;
-            else target = (level > thermalPol.gpuCoolCap) ? thermalPol.gpuCoolCap : level;
             quietNs = 0;
         } else if (effPct >= 90u) {
             const unsigned step = (mode == TbPower::Performance) ? ceiling : (level + 3u);
@@ -2025,34 +2033,19 @@ void dcvsWorker(void *, wait_result_t)
         // Apply the interaction floor even when the proportional ramp starts
         // at level 1. Thermal limits below always have the final vote.
         if (!cooling && target < uiFloor) target = uiFloor;
-        if (saver && target > 8u) target = 8u; // 680 MHz, never raise the BCL or thermal ceiling
-        if (!cooling && extended && ok && temp > kSoftTemp) {
-            const unsigned span = static_cast<unsigned>(kCoolTemp - kSoftTemp);
-            const unsigned headroom = (temp < kCoolTemp) ? static_cast<unsigned>(kCoolTemp - temp) : 0u;
-            const unsigned floorLvl = thermalPol.gpuSoftFloor;
-            const unsigned limit = floorLvl + (ceiling - floorLvl) * headroom / span;
-            if (target > limit) target = limit;
-        }
-        const uint32_t pendCtrl = __atomic_exchange_n(&gDcvsPendingCtrl, 0u, __ATOMIC_ACQ_REL);
-        if (pendCtrl == 1u || pendCtrl == 2u) {
-            const uint32_t feat = (pendCtrl == 1u) ? 12u : 11u;
-            const uint32_t cmd[3] = {feat, 0u, 0u};
-            uint32_t hdr = 0, err = 0;
-            const auto r = hfiExchange(11u, cmd, 3u, hdr, err);
-            printf("TB710FU A750: hfi_ctrl feat=%u en=0 rc=%u hdr=%08x err=%08x\n", feat, r, hdr, err);
-            if (pendCtrl == 2u && r == AdrenoHfiSuccess && !err) gDcvsBcl = 3u;
-        }
         const uint32_t forced = __atomic_load_n(&gDcvsForceLevel, __ATOMIC_RELAXED);
         if (forced >= 1u && forced <= kTop) {
             target = forced;
             idleSleepMs = 16u;
         }
+        target = TbPower::limitGpuVote(mode, target, level, ceiling, ok, cooling, temp);
         if (target != level) {
             if (!sendDcvsVote(target)) { native_gpu_dcvs[3] = native_gpu_dcvs[3] + 1u; break; }
             level = target;
             downshiftNs = 0;
         }
     }
+    gDcvsSample.publish(0, 0, 0, 0, false);
     gDcvsPeerThermal.update(0, false, false, true);
     if (hfiHealthy() && level > 1u) (void)sendDcvsVote(1u);
     native_gpu_dcvs[0] = 0u;
@@ -2283,6 +2276,8 @@ extern "C" void native_adreno_display_fence_wait(void)
     if (now > prev) absolutetime_to_nanoseconds(now - prev, &gapNs);
     if (!prev || gapNs > 120000000ull) tb710fu_interaction_started(now);
 }
+
+const TbPower::GpuSample *tb710fu_dcvs_sample() { return &gDcvsSample; }
 
 extern "C" int tb710fu_a750_temp_deci_c(void)
 {
