@@ -329,8 +329,9 @@ void nw_wmi_discovery_rx(unsigned mhz) {
 
 void nw_wmi_scan_result(unsigned radio, const u32 *mhz, unsigned count, int result) {
   const struct nw_scan_list_info info = nw_scan_list_info_get(mhz, count);
-  lx_log(6, "wifi: wmi scan pdev=%u channels=%u five=%u ch157=%u rc=%d seq=%u",
-         radio, count, info.band5, info.ch157, result, count_one(&nw_wifi_stats.attempts));
+  lx_log(6, "wifi: wmi scan pdev=%u channels=%u five=%u ch157=%u rc=%d seq=%u first_mhz=%u",
+         radio, count, info.band5, info.ch157, result, count_one(&nw_wifi_stats.attempts),
+         count && mhz ? mhz[0] : 0);
 }
 
 static void reset_channel_sync(void) {

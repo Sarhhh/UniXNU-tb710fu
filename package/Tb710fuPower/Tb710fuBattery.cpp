@@ -22,6 +22,7 @@
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
 #include <kern/clock.h>
+#include <mach/mach_time.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
@@ -67,7 +68,7 @@ struct PowerSample {
     Tb710fuBatterySnapshot readings;
     uint32_t valid;
     uint32_t cycle;
-    uint64_t time;
+    uint64_t continuous;
 };
 
 IOSimpleLock *gPowerSampleLock;
@@ -77,6 +78,28 @@ bool hasSampleFields(uint32_t valid, uint32_t fields)
 {
     return (valid & fields) == fields;
 }
+
+// A GLINK cycle spans several GETs. Its last answer can arrive after wake
+// even if the capacity and charge counter were both read before sleep.
+struct PowerCycleClock {
+    uint64_t continuous = 0;
+    uint64_t awake = 0;
+
+    bool coherent(uint64_t wallEnd, uint64_t awakeEnd) const {
+        if (!continuous || wallEnd < continuous || awakeEnd < awake) return false;
+        const uint64_t elapsed = wallEnd - continuous, active = awakeEnd - awake;
+        uint64_t skewNs = 0;
+        absolutetime_to_nanoseconds(elapsed > active ? elapsed - active : active - elapsed, &skewNs);
+        return skewNs <= 2000000ull;
+    }
+
+    bool endpoint(uint64_t wallEnd, uint64_t awakeEnd, uint32_t valid) const {
+        // powerd may keep an earlier status or USB state after a timeout.
+        constexpr uint32_t needed = (1u << BmStatus) | (1u << BmPresent) |
+                                    (1u << BmCapacity) | (1u << BmUsbOnline);
+        return hasSampleFields(valid, needed) && coherent(wallEnd, awakeEnd);
+    }
+};
 
 // One line per boot describing what the ADT says about the path this driver needs. Read-only.
 void survey()
@@ -122,16 +145,28 @@ class Tb710fuBattery : public IOPMPowerSource {
     bool wasUp = false, published = false;
     uint32_t refreshes = 0;
     uint64_t lastNotification = 0, lastPowerCycle = 0;
+    PowerCycleClock cycleClock{};
     Tb710fuBattmgr bm;
     QcomUcsi ucsi = {};
     QcomAltmode altmode = {};
     uint32_t ucsiPending = 0;
     bool ucsiEnabled = true;
     bool usbNotice = false, usbOnline = false;
+    bool cdcStatusFresh = false, cdcInputOffline = false;
+    bool cdcRechecked = false;
+    uint32_t cdcRechecks = 0;
+    enum CdcAckStage { CdcNone, CdcDetached, CdcNotified, CdcChecking };
+    CdcAckStage cdcAck = CdcNone;
+    uint32_t cdcAckWriteNotices = 0, cdcAckReadNotices = 0, cdcReadyNotices = 0, cdcAckRestores = 0;
     unsigned usbMv = 0;  // from the last complete battery cycle, never a partial update
     uint32_t sdpLimit = 0;
     bool autoSdp = true;
     Tb710fuPowerLink *link = nullptr;
+    volatile uint32_t probeReqSeq = 0, probeDoneSeq = 0;
+    uint32_t probeOp = 0, probeProp = 0, probeVal = 0;
+    uint32_t probeActive = 0, probeActiveOp = 0, probeActiveProp = 0;
+    uint32_t probeReplyProp = 0, probeReplyVal = 0, probeReplies = 0;
+    int32_t probeReplyRc = -1;
 
     static void linkState(void *context, int up) {
         Tb710fuBattery *self = static_cast<Tb710fuBattery *>(context);
@@ -261,6 +296,7 @@ class Tb710fuBattery : public IOPMPowerSource {
     void resetBatteryLink() {
         withdrawBatteryData();
         tb710fu_battmgr_init(&bm);
+        cycleClock = {};
         bm.sdp_limit_ua = sdpLimit;
     }
     void reportSubscription() {
@@ -303,10 +339,18 @@ class Tb710fuBattery : public IOPMPowerSource {
         uint8_t out[TB710FU_BATTMGR_REQUEST_BYTES];
         const uint32_t n = tb710fu_battmgr_next(&bm, out);
         if (!n) return;
+        if (bm.in_flight && bm.cursor == BmStatus)
+            cycleClock = {mach_continuous_time(), mach_absolute_time()};
         if (tb710fu_power_link_send(link, out, n)) native_battery_stats[15] = native_battery_stats[15] + 1;  // the timer skips the field
         request->setTimeoutMS(kRequestMs);
     }
+    void updateCdcHint() {
+        tb710fu_cdc_detached_hint(wasUp && ucsiEnabled && !ucsiPending && !usbNotice &&
+                                 cdcStatusFresh && cdcInputOffline && ucsi_idle_detached(&ucsi));
+    }
     void reportUcsi() {
+        if (!ucsi.status_valid) cdcStatusFresh = false;
+        updateCdcHint();
         if (!ucsi.status_valid && (bm.usb_source || bm.usb_detached)) {
             bm.usb_source = bm.usb_detached = 0;
             tb710fu_battmgr_usb_changed(&bm);
@@ -376,16 +420,54 @@ class Tb710fuBattery : public IOPMPowerSource {
         if (n) sendUcsi(out, n);
         else reportPd();
     }
+    // A CCI notification without a connector number revokes freshness but
+    // does not start GET_CONNECTOR_STATUS. Borrow one complete battery cycle
+    // to revalidate an otherwise idle, detached port. Never call from the
+    // notification or ACK paths: a PPM may notify about our own completion.
+    void recheckCdc(bool offline, uint32_t phase) {
+        if (phase != kCdcPollNeedProof || !offline || cdcStatusFresh || cdcRechecked ||
+            !wasUp || !ucsiEnabled || ucsiPending || usbNotice || ucsi.pdo_quarantined ||
+            !ucsi_idle_detached(&ucsi)) return;
+        cdcRechecked = true;
+        ++cdcRechecks;
+        recheckContract();
+    }
     void receiveUcsi(const uint8_t *data, uint32_t length) {
         if (!wasUp || !ucsiEnabled || length < 12 || ucsi.state == kUcsiFailed) return;
         const uint32_t opcode = ucsi_get32(data + 8);
+        bool checkAck = false;
         if (opcode == kUcsiOpNotify) {
+            // Revoke immediately, even for a possible completion interrupt.
+            // Only a pending ACK_COMMAND write guarantees that its normal
+            // CCI read will be issued *after* this notice. A second notice
+            // or a read already in flight loses that ordering guarantee.
+            const bool detached = cdcStatusFresh && cdcRechecked && cdcInputOffline && !usbNotice &&
+                ucsi_power_role(&ucsi) == kUcsiPowerDetached;
+            const bool ack = detached && ucsi.state == kUcsiAckStatus && ucsi.refreshing;
+            if (ack && ucsiPending == kUcsiOpWrite) ++cdcAckWriteNotices;
+            if (ack && ucsiPending == kUcsiOpRead) ++cdcAckReadNotices;
+            if (detached && ucsi.state == kUcsiReady) ++cdcReadyNotices;
+            cdcAck = ack && cdcAck == CdcDetached && ucsiPending == kUcsiOpWrite &&
+                ucsi_get32(data) == QCOM_UCSI_OWNER && ucsi_get32(data + 4) == 2u
+                ? CdcNotified : CdcNone;
+            cdcStatusFresh = false;
+            updateCdcHint();
             if (!ucsi_notify_ready(&ucsi, ucsiPending)) return;
         } else {
-            if (!ucsi_expected_reply(ucsiPending, data, length)) return;
+            if (!ucsi_expected_reply(ucsiPending, data, length)) {
+                cdcAck = CdcNone;
+                return;
+            }
+            checkAck = cdcAck == CdcChecking && opcode == kUcsiOpRead &&
+                ucsi.state == kUcsiAckStatus && ucsi.refreshing && !ucsi.change_read &&
+                !ucsi.change_pending && !ucsi.polling && !ucsi.pdo_quarantined &&
+                length == ucsi.buffer_bytes + 16u && ucsi.version &&
+                (ucsi_get32(data + 12 + kUcsiOffVersion) & 0xffffu) == ucsi.version;
+            cdcAck = cdcAck == CdcNotified && opcode == kUcsiOpWrite ? CdcChecking : CdcNone;
             ucsiTimer->cancelTimeout();
             ucsiPending = 0;
             if (ucsi_get32(data + length - 4)) {
+                cdcAck = CdcNone;
                 if (!ucsi_optional_write_rejected(&ucsi, opcode) && !ucsi_drain_optional(&ucsi)) {
                     ucsi.state = kUcsiFailed;
                     ucsi.status_valid = 0;
@@ -404,7 +486,22 @@ class Tb710fuBattery : public IOPMPowerSource {
         // trigger another GLINK sample of its own.
         const bool supplyChanged = statusRead && (firstStatus || ucsi.change_read ||
             ((ucsi.status ^ prior) & (0x1fu << 16)) || rdo != ucsi.rdo);
+        if (checkAck && !n && ucsi.cci == kUcsiCciAckComplete && ucsi_idle_detached(&ucsi) &&
+            cdcRechecked && cdcInputOffline && !usbNotice) {
+            cdcStatusFresh = true;
+            ++cdcAckRestores;
+        }
         if (statusRead) {
+            // Arm only for this passive read of a disconnected port. A real
+            // connector change uses ACK_CHANGE, which can clear its latch.
+            cdcAck = cdcRechecked && cdcInputOffline && !usbNotice && !supplyChanged &&
+                ucsi.state == kUcsiAckStatus && ucsi.refreshing && !ucsi.change_read &&
+                !ucsi.refresh_due && !ucsi.pdo_quarantined &&
+                (ucsi.cci & ~0xff00u) == kUcsiCciCommandComplete &&
+                ucsi_power_role(&ucsi) == kUcsiPowerDetached ? CdcDetached : CdcNone;
+            // An optional read, including our own, cannot rearm its budget.
+            if (!ucsi.refreshing) cdcRechecked = false;
+            cdcStatusFresh = true;
             bm.usb_source = ucsi_power_role(&ucsi) == kUcsiPowerSource;
             bm.usb_detached = ucsi_power_role(&ucsi) == kUcsiPowerDetached;
             usbNotice = false;
@@ -423,6 +520,7 @@ class Tb710fuBattery : public IOPMPowerSource {
         Tb710fuBattery *self = OSDynamicCast(Tb710fuBattery, owner);
         if (!self || !self->wasUp) return;
         if (self->ucsiPending) {
+            self->cdcAck = CdcNone;
             self->ucsiPending = 0;
             if (ucsi_drain_optional(&self->ucsi)) {
                 self->sendUcsi(nullptr, 0);
@@ -460,6 +558,8 @@ class Tb710fuBattery : public IOPMPowerSource {
     }
     void reportInput(const Tb710fuBatterySnapshot &s) {
         usbOnline = s.usb_input_status >= BmInputNoVoltage;
+        cdcInputOffline = s.usb_input_status == BmInputOffline;
+        updateCdcHint();
         usbMv = static_cast<unsigned>(s.adapter_mv);
         setProperty("Tb710fuUsbInputStatus", static_cast<uint32_t>(s.usb_input_status), 32);
         setProperty("Tb710fuUsbInputPowerValid", s.usb_power_valid ? kOSBooleanTrue : kOSBooleanFalse);
@@ -477,6 +577,7 @@ class Tb710fuBattery : public IOPMPowerSource {
         reportPd();
     }
     void invalidateInput() {
+        setProperty("Tb710fuPowerSampleContinuousMs", 0ull, 64);
         // The USB fields have just been discarded. Preserve the independent
         // battery readings in IORegistry until a complete new cycle arrives.
         Tb710fuBatterySnapshot empty = {};
@@ -492,16 +593,35 @@ class Tb710fuBattery : public IOPMPowerSource {
     void publish() {
         Tb710fuBatterySnapshot s = {};
         tb710fu_battmgr_snapshot(&bm, &s);
+        // In-progress snapshots cannot be used as standby endpoints. Keep
+        // the existing awake-time notification cadence and 60 s refresh.
+        setProperty("Tb710fuPowerSampleContinuousMs", 0ull, 64);
+        const uint64_t continuous = mach_continuous_time();
+        const uint64_t awake = mach_absolute_time();
+        const bool coherent = cycleClock.coherent(continuous, awake);
+        const bool usable = cycleClock.endpoint(continuous, awake, bm.valid) &&
+                            s.present && s.charge_known && s.external_known;
+        cycleClock = {};
+        const uint32_t cdcPhase = tb710fu_cdc_poll_status();
         if (bm.valid & (1u << BmUsbOnline)) {
             if (!s.external) ucsi.source_pdo = 0;
             if (usbNotice || (!usbOnline && s.usb_input_status >= BmInputNoVoltage &&
                               !ucsi.source_pdo && ucsi.state == kUcsiReady)) {
                 usbNotice = false;
                 recheckContract();
+            } else {
+                recheckCdc(s.usb_input_status == BmInputOffline, cdcPhase);
             }
         }
+        setProperty("Tb710fuCdcPollState", cdcPhase, 32);
+        setProperty("Tb710fuCdcStatusFresh", cdcStatusFresh ? kOSBooleanTrue : kOSBooleanFalse);
+        setProperty("Tb710fuCdcRechecks", cdcRechecks, 32);
+        setProperty("Tb710fuCdcAckWriteNotices", cdcAckWriteNotices, 32);
+        setProperty("Tb710fuCdcAckReadNotices", cdcAckReadNotices, 32);
+        setProperty("Tb710fuCdcReadyNotices", cdcReadyNotices, 32);
+        setProperty("Tb710fuCdcAckRestores", cdcAckRestores, 32);
         if (IOSimpleLock *lock = __atomic_load_n(&gPowerSampleLock, __ATOMIC_ACQUIRE)) {
-            const PowerSample sample = {s, bm.valid, bm.cycles_done, mach_absolute_time()};
+            const PowerSample sample = {s, bm.valid, bm.cycles_done, coherent ? continuous : 0ull};
             IOSimpleLockLock(lock);
             gPowerSample = sample;
             IOSimpleLockUnlock(lock);
@@ -545,6 +665,7 @@ class Tb710fuBattery : public IOPMPowerSource {
         // A diagnostic, not a persistent power-source setting. Keeping it
         // out of the PS dictionary lets a later missing GET retire the key.
         optionalReading("ChargeControlLimit", s.ctrl_limit_ua >= 1000 ? s.ctrl_limit_ua / 1000 : -1);
+        setProperty("Tb710fuCdcDarkWaits", (uint64_t)tb710fu_cdc_dark_waits(), 32);
         setProperty("Tb710fuUsbSession", (uint64_t)bm.usb_session, 32);
         setProperty("Tb710fuUsbLimitSets", (uint64_t)bm.limit_sets, 32);
         setProperty("Tb710fuUsbLimitTries", (uint64_t)bm.limit_tries, 32);
@@ -596,6 +717,13 @@ class Tb710fuBattery : public IOPMPowerSource {
                    s.percent, s.voltage_mv, s.current_ma, s.charging);
         }
         updateStatus();
+        uint64_t continuousNs = 0, awakeNs = 0;
+        absolutetime_to_nanoseconds(continuous, &continuousNs);
+        absolutetime_to_nanoseconds(awake, &awakeNs);
+        setProperty("Tb710fuPowerSampleAwakeMs", awakeNs / 1000000ull, 64);
+        // Only seal a single awake cycle with fresh source and gauge state.
+        // This diagnostic must not change powerd or trigger another refresh.
+        if (usable) setProperty("Tb710fuPowerSampleContinuousMs", continuousNs / 1000000ull, 64);
     }
     void counters() {
         native_battery_stats[6] = (int32_t)bm.cycles_done;
@@ -629,6 +757,8 @@ class Tb710fuBattery : public IOPMPowerSource {
                 self->refresh->cancelTimeout();
                 self->ucsiPending = 0;
                 self->ucsi = {};
+                self->cdcAck = CdcNone;
+                self->cdcRechecked = false;
                 self->altmode = {};
                 self->resetBatteryLink();
                 self->reportSubscription();
@@ -707,16 +837,51 @@ class Tb710fuBattery : public IOPMPowerSource {
                 continue;
             }
             if (!self->wasUp) continue;
+            if (self->probeActive && length >= 24 && ucsi_get32(data) == TB710FU_BATTMGR_OWNER &&
+                ucsi_get32(data + 4) == TB710FU_BATTMGR_TYPE_REQUEST &&
+                ucsi_get32(data + 8) == self->probeActiveOp &&
+                ucsi_get32(data + 12) == self->probeActiveProp) {
+                self->probeReplyProp = ucsi_get32(data + 12);
+                self->probeReplyVal = ucsi_get32(data + 16);
+                self->probeReplyRc = static_cast<int32_t>(ucsi_get32(data + 20));
+                self->probeReplies++;
+                self->probeActive = 0;
+                tb710fu_battmgr_refresh(&self->bm, 0);
+                self->pump();
+                continue;
+            }
             const uint32_t usbEvents = self->bm.usb_events;
             const int result = tb710fu_battmgr_receive(&self->bm, data, length);
             if (usbEvents != self->bm.usb_events) {
                 self->usbNotice = true;
+                self->cdcAck = CdcNone;
+                self->cdcStatusFresh = false;
+                self->cdcRechecked = false;
                 self->ucsi.source_pdo = 0;
                 self->reportUcsi();
                 self->invalidateInput();
             }
             if (result == BmAnswer || result == BmCycleDone) self->request->cancelTimeout();
             self->handle(result);
+        }
+        if (self->wasUp && self->link &&
+            __atomic_load_n(&self->probeReqSeq, __ATOMIC_ACQUIRE) != self->probeDoneSeq) {
+            self->probeDoneSeq = __atomic_load_n(&self->probeReqSeq, __ATOMIC_ACQUIRE);
+            uint8_t pkt[TB710FU_BATTMGR_REQUEST_BYTES];
+            auto put32 = [](uint8_t *p, uint32_t v) {
+                p[0] = static_cast<uint8_t>(v); p[1] = static_cast<uint8_t>(v >> 8);
+                p[2] = static_cast<uint8_t>(v >> 16); p[3] = static_cast<uint8_t>(v >> 24);
+            };
+            put32(pkt + 0, TB710FU_BATTMGR_OWNER);
+            put32(pkt + 4, TB710FU_BATTMGR_TYPE_REQUEST);
+            put32(pkt + 8, self->probeOp);
+            put32(pkt + 12, 0u);
+            put32(pkt + 16, self->probeProp);
+            put32(pkt + 20, self->probeVal);
+            self->probeActive = 1u;
+            self->probeActiveOp = self->probeOp;
+            self->probeActiveProp = self->probeProp;
+            (void)tb710fu_power_link_send(self->link, pkt, sizeof(pkt));
         }
     }
     static void requestAction(OSObject *owner, IOTimerEventSource *) {
@@ -747,6 +912,22 @@ public:
         OSSafeReleaseNULL(pack);
         OSSafeReleaseNULL(packLabel);
         IOPMPowerSource::free();
+    }
+    int submitUsbProbe(uint32_t op, uint32_t prop, uint32_t val) {
+        if (!wasUp || !link || !inbox) return -19;
+        probeOp = op;
+        probeProp = prop;
+        probeVal = val;
+        __atomic_add_fetch(&probeReqSeq, 1u, __ATOMIC_RELEASE);
+        inbox->interruptOccurred(nullptr, nullptr, 0);
+        return 0;
+    }
+    size_t usbProbeStatus(char *buf, size_t cap) const {
+        if (!buf || cap == 0u) return 0u;
+        const int n = snprintf(buf, cap, "op=%#x prop=%u sent=%u -> rprop=%u rval=%u rc=%d n=%u",
+                               probeOp, probeProp, probeVal, probeReplyProp, probeReplyVal,
+                               probeReplyRc, probeReplies);
+        return n > 0 ? (static_cast<size_t>(n) < cap ? static_cast<size_t>(n) : cap - 1u) : 0u;
     }
     bool startBattery() {
         tb710fu_battmgr_init(&bm);
@@ -792,6 +973,24 @@ OSDefineMetaClassAndStructors(AppleSmartBatteryBank, IOService)
 // Called by Macos27Services.cpp before postModLoad (the constructor below is deferred, like the AES class).
 extern "C" void tb710fu_battery_meta_init(void) __asm__("__GLOBAL__sub_I_Tb710fuBattery.cpp");
 
+static Tb710fuBattery *gBatteryInstance = nullptr;
+
+extern "C" int tb710fu_battery_usb_probe(uint32_t op, uint32_t prop, uint32_t val)
+{
+    Tb710fuBattery *b = __atomic_load_n(&gBatteryInstance, __ATOMIC_ACQUIRE);
+    return b ? b->submitUsbProbe(op, prop, val) : -19;
+}
+
+extern "C" size_t tb710fu_battery_usb_probe_status(char *buf, size_t cap)
+{
+    Tb710fuBattery *b = __atomic_load_n(&gBatteryInstance, __ATOMIC_ACQUIRE);
+    if (!b) {
+        const int n = snprintf(buf, cap, "unavailable");
+        return n > 0 ? static_cast<size_t>(n) : 0u;
+    }
+    return b->usbProbeStatus(buf, cap);
+}
+
 extern "C" void tb710fu_battery_report(void)
 {
     IOSimpleLock *lock = __atomic_load_n(&gPowerSampleLock, __ATOMIC_ACQUIRE);
@@ -801,13 +1000,18 @@ extern "C" void tb710fu_battery_report(void)
     }
     const PowerSample sample = gPowerSample;
     IOSimpleLockUnlock(lock);
-    if (!sample.time) {
-        printf("TB710FU power: waiting for first PMIC GLINK refresh\n");
+    if (!sample.continuous) {
+        printf("TB710FU power: waiting for a coherent PMIC GLINK refresh\n");
         return;
     }
 
     uint64_t ageNs = 0;
-    absolutetime_to_nanoseconds(mach_absolute_time() - sample.time, &ageNs);
+    const uint64_t now = mach_continuous_time();
+    if (now < sample.continuous) {
+        printf("TB710FU power: PMIC GLINK sample clock discontinuity\n");
+        return;
+    }
+    absolutetime_to_nanoseconds(now - sample.continuous, &ageNs);
     const Tb710fuBatterySnapshot &s = sample.readings;
     printf("TB710FU power: source=pmic-glink cycle=%u age_ms=%llu external=%d charging=%d\n",
            sample.cycle, (unsigned long long)(ageNs / 1000000),
@@ -853,5 +1057,6 @@ extern "C" void tb710fu_battery_start(void)
         battery->release();
         return;
     }
+    __atomic_store_n(&gBatteryInstance, battery, __ATOMIC_RELEASE);
     battery->release();  // the platform's attachment keeps it
 }

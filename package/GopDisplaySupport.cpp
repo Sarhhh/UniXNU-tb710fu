@@ -45,6 +45,9 @@ extern "C" unsigned int pmap_cache_attributes(ppnum_t pn);
 #include "Tb710fuInput/Tb710fuInput.h"
 extern "C" {
 #include "Tb710fuInput/Tb710fuBacklightCore.h"
+extern uint64_t tb710fu_touch_last_mach(void);
+extern int tb710fu_panel_switch_hz(unsigned targetHz);
+extern unsigned native_legacy_vblank_hz(void);
 }
 
 namespace {
@@ -698,10 +701,46 @@ SYSCTL_PROC(_hw, OID_AUTO, unixnu_dpu_ubwc_ctrl,
     nullptr, 0, ubwcCtrlSysctl, "IU",
     "SM8650 DPU SSPP_UBWC_STATIC_CTRL register value");
 
+int gPromotionMode = 1; // 0=off, 1=balanced(default), 2=saver, 3=reading
+volatile unsigned gPromoDiv = 1u;
+volatile uint64_t gPromoSkipped = 0u;
+uint32_t gPromoLastFlips = 0u;
+uint64_t gPromoLastFlipMach = 0u;
+unsigned gPromoSkipCount = 0u;
+
+int promotionSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+    int val = __atomic_load_n(&gPromotionMode, __ATOMIC_RELAXED);
+    const int err = sysctl_handle_int(oid, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val < 0 || val > 3) return EINVAL;
+    __atomic_store_n(&gPromotionMode, val, __ATOMIC_RELAXED);
+    return 0;
+}
+
+int panelHzSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+    int val = static_cast<int>(native_legacy_vblank_hz());
+    const int err = sysctl_handle_int(oid, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val != 60 && val != 120 && val != 144) return EINVAL;
+    return tb710fu_panel_switch_hz(static_cast<unsigned>(val)) == 0 ? 0 : EIO;
+}
+
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_scanout,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     nullptr, 0, sleepScanoutSysctl, "A",
     "DPU INTF scanout stop/start state across system sleep");
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_promotion,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    nullptr, 0, promotionSysctl, "I",
+    "Adaptive VSync pacing: 0=off, 1=balanced, 2=saver, 3=reading");
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_panel_hz,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    nullptr, 0, panelHzSysctl, "I",
+    "Hardware panel refresh rate switch (60/120/144 Hz)");
 }  // namespace
 
 extern "C" void tb710fu_dpu_ubwc_init(void)
@@ -1477,10 +1516,15 @@ extern "C" bool native_legacy_publish_brightness(IOService *display)
     OSDictionary *parameters = OSDictionary::withCapacity(2);
     if (!parameters) return false;
     const unsigned level = tb710fu_backlight_level_for_percent(static_cast<unsigned>(percent));
+    const unsigned floor_nits = TB710FU_BACKLIGHT_MIN_NITS * 1000u;
+    const unsigned floor_level = tb710fu_backlight_level_for_nits(
+        static_cast<int32_t>(TB710FU_BACKLIGHT_MIN_NITS << 16), TB710FU_BACKLIGHT_MAX_NITS);
     const unsigned ceiling = TB710FU_BACKLIGHT_MAX_NITS * 1000u;
-    const unsigned initial = tb710fu_backlight_milli_nits_for_level(level, TB710FU_BACKLIGHT_MAX_NITS);
-    const bool ok = add_brightness_range(parameters, "brightness", 1u, TB710FU_SY7758_MAX_LEVEL, level) &&
-                    add_brightness_range(parameters, "BrightnessMilliNits", 1u, ceiling, initial) &&
+    unsigned initial = tb710fu_backlight_milli_nits_for_level(level, TB710FU_BACKLIGHT_MAX_NITS);
+    if (initial < floor_nits) initial = floor_nits;
+    const unsigned init_level = level < floor_level ? floor_level : level;
+    const bool ok = add_brightness_range(parameters, "brightness", floor_level, TB710FU_SY7758_MAX_LEVEL, init_level) &&
+                    add_brightness_range(parameters, "BrightnessMilliNits", floor_nits, ceiling, initial) &&
                     display->setProperty("IODisplayParameters", parameters) &&
                     display->setProperty("external", false) &&
                     display->setProperty("backlight-control", true);
@@ -2453,11 +2497,18 @@ static unsigned dsiSendShortDcsRetry(uint8_t cmd)
     return rc;
 }
 
+extern "C" bool tb710fu_touch_has_fw(void) __attribute__((weak_import));
+
 extern "C" void tb710fu_gop_sleep_suspend(void)
 {
     IOLock *lock = tb710fuPanelLock();
     if (!lock) return;
     IOLockLock(lock);
+    if (tb710fu_touch_has_fw && !tb710fu_touch_has_fw()) {
+        snprintf(gSleepSuspendReport, sizeof(gSleepSuspendReport), "sus skip-no-touch-fw");
+        IOLockUnlock(lock);
+        return;
+    }
     if (__atomic_exchange_n(&gSleepPanelOff, 1u, __ATOMIC_ACQ_REL) == 0u) {
         gPanelPower.sleeping = gPanelPower.pendingOn = true;
         tb710fu_vblank_switch_quiet(true);
@@ -3121,6 +3172,10 @@ extern "C" void tb710fu_gop_display_report(void)
     /* What the panel and the controller actually latch, next to what the driver reported above. */
     native_legacy_report_vblank();
     native_legacy_report_panel_timing();
+    printf("TB710FU GopDisplay: promo mode=%d div=%u skip=%llu\n",
+           __atomic_load_n(&gPromotionMode, __ATOMIC_RELAXED),
+           __atomic_load_n(&gPromoDiv, __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_load_n(&gPromoSkipped, __ATOMIC_RELAXED));
     printf("TB710FU GopDisplay: api_power off=%llu on=%llu skipped=%llu failed=%llu\n",
            (unsigned long long)__atomic_load_n(&gApiPowerOff, __ATOMIC_RELAXED),
            (unsigned long long)__atomic_load_n(&gApiPowerOn, __ATOMIC_RELAXED),
@@ -3282,7 +3337,46 @@ extern "C" void native_legacy_vsync_notify(void *display, uint64_t timestamp, ui
         printf("TB710FU GopDisplay: vsync sender live (fixture %llx + slide %llx)\n",
                (unsigned long long)kLegacySwapNotifyDispatchFixture, (unsigned long long)gIoavSlide);
     }
-    send(display, timestamp, continuousTime, interval);
+    unsigned div = 1u;
+    const int promo = __atomic_load_n(&gPromotionMode, __ATOMIC_RELAXED);
+    if (promo > 0 && !tb710fu_backlight_is_off()) {
+        const uint64_t now = mach_absolute_time();
+        const uint32_t flips = native_legacy_swapstat[9] + static_cast<uint32_t>(gFrames);
+        if (flips != gPromoLastFlips) {
+            gPromoLastFlips = flips;
+            gPromoLastFlipMach = now;
+        }
+        uint64_t touchIdleNs = 10000000000ull;
+        const uint64_t lastTouch = tb710fu_touch_last_mach();
+        if (lastTouch && now >= lastTouch) {
+            absolutetime_to_nanoseconds(now - lastTouch, &touchIdleNs);
+        }
+        const uint64_t holdNs = (promo == 1) ? 1500000000ull : ((promo == 2) ? 800000000ull : 600000000ull);
+        if (touchIdleNs >= holdNs) {
+            uint64_t flipIdleNs = 10000000000ull;
+            if (gPromoLastFlipMach && now >= gPromoLastFlipMach) {
+                absolutetime_to_nanoseconds(now - gPromoLastFlipMach, &flipIdleNs);
+            }
+            if (flipIdleNs < 350000000ull) {
+                // Active video/animation without touch: halve VSync rate (144->72 or 120->60 Hz).
+                div = 2u;
+            } else {
+                // Static desktop/reading: step down to 24-36 Hz.
+                div = (promo == 1) ? 4u : ((promo == 2) ? 5u : 6u);
+            }
+        }
+    }
+    __atomic_store_n(&gPromoDiv, div, __ATOMIC_RELAXED);
+    if (div > 1u) {
+        if (++gPromoSkipCount < div) {
+            gPromoSkipped = gPromoSkipped + 1u;
+            return;
+        }
+        gPromoSkipCount = 0u;
+    } else {
+        gPromoSkipCount = 0u;
+    }
+    send(display, timestamp, continuousTime, interval * div);
     gVsyncDelivered = gVsyncDelivered + 1;
 }
 

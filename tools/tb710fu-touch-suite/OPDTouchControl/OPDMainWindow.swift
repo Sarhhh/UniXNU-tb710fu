@@ -103,7 +103,7 @@ struct OPDMainWindowView: View {
         case .pen: TBPenSettingsView(telemetry: telemetry)
         case .keyboard: OPDKeyboardSettingsView(store: store, kbd: kbd)
         case .display: OPDDisplaySensorsSettingsView(store: store, telemetry: telemetry)
-        case .audio: TBOutputSettingsView()
+        case .audio: TBOutputPanel(model: telemetry.audioOutput)
         case .power: OPDPowerSystemSettingsView(store: store, telemetry: telemetry)
         }
     }
@@ -199,6 +199,8 @@ final class OPDMainWindowController: NSObject, NSWindowDelegate {
         let win = prepareWindow(section: section)
         if win.isMiniaturized { win.deminiaturize(nil) }
         win.makeKeyAndOrderFront(nil)
+        telemetry.audioOutput.polling.windowIsKey = win.isKeyWindow
+        telemetry.audioOutput.polling.appActive = NSApp.isActive
         telemetry.setMainWindowCovered(!win.occlusionState.contains(.visible))
         NSApp.activate(ignoringOtherApps: true)
         onVisibilityChanged(true)
@@ -257,6 +259,16 @@ final class OPDMainWindowController: NSObject, NSWindowDelegate {
 
     func windowDidDeminiaturize(_ notification: Notification) {
         onVisibilityChanged(true)
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        guard let win = notification.object as? NSWindow, win === window else { return }
+        telemetry.audioOutput.polling.windowIsKey = true
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        guard let win = notification.object as? NSWindow, win === window else { return }
+        telemetry.audioOutput.polling.windowIsKey = false
     }
 
     func windowDidChangeOcclusionState(_ notification: Notification) {

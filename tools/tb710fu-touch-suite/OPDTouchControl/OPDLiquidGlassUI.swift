@@ -597,6 +597,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     private var sessionInactiveObserver: NSObjectProtocol?
     private var screenSleepObserver: NSObjectProtocol?
     private var screenWakeObserver: NSObjectProtocol?
+    private var powerObservers: [NSObjectProtocol] = []
     private var lockKeyboard: OPDLockKeyboard?
     private var penRefresh: LenovoPenRefresh?
 
@@ -807,14 +808,33 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             suspensionBehavior: .deliverImmediately
         )
         let wsnc = NSWorkspace.shared.notificationCenter
+        // Do not use setDesktopPaused for system power messages. A display
+        // or console edge owns the existing BLE session and battery policy.
+        for (name, sleeping) in [(NSWorkspace.willSleepNotification, true),
+                                 (NSWorkspace.didWakeNotification, false)] {
+            powerObservers.append(wsnc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                if sleeping {
+                    OPDUnlockDaemonClient.noteSystemWillSleep()
+                } else {
+                    OPDAudioIdleService.requestRelease()
+                    OPDUnlockDaemonClient.noteSystemDidWake()
+                }
+                MainActor.assumeIsolated {
+                    self?.telemetry.penAssist.systemSleepChanged(sleeping)
+                    self?.telemetry.audioOutput.polling.systemSleeping = sleeping
+                }
+            })
+        }
         sessionActiveObserver = wsnc.addObserver(
             forName: NSWorkspace.sessionDidBecomeActiveNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
+            OPDAudioIdleService.requestRelease()
             MainActor.assumeIsolated {
                 self?.focusMonitor?.desktopSessionBecameActive()
                 if self?.focusMonitor?.isSessionScreenLocked() == false {
+                    self?.kbdController?.desktopAudioRestored()
                     self?.penRefresh?.setLocked(false)
                     self?.telemetry.setDesktopPaused("lock", false)
                 }
@@ -824,6 +844,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         sessionInactiveObserver = wsnc.addObserver(
             forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main
         ) { [weak self] _ in
+            OPDUnlockDaemonClient.noteSessionResigned()
             MainActor.assumeIsolated {
                 self?.focusMonitor?.desktopSessionResigned()
                 self?.transitionController?.dismiss()
@@ -845,6 +866,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             object: nil,
             queue: .main
         ) { _ in
+            OPDAudioIdleService.requestRelease()
             OPDUnlockDaemonClient.noteDisplayDidWake()
         }
         // Start checking at Ctrl+Cmd+Q. The system lock still needs to be confirmed.
@@ -894,6 +916,14 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         updateKeyboardStatusItem()
     }
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        telemetry.audioOutput.polling.appActive = true
+    }
+
+    func applicationDidResignActive(_ notification: Notification) {
+        telemetry.audioOutput.polling.appActive = false
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !flag {
             mainWindowController?.show(section: .overview)
@@ -913,6 +943,8 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func handleScreenIsUnlockedNotification(_ note: Notification) {
+        // A release hint is safe even when the console handoff is incomplete.
+        OPDAudioIdleService.requestRelease()
         Task { @MainActor [weak self] in
             guard let self else { return }
             self.lockKeyboard?.reconcile()
@@ -939,10 +971,13 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        OPDAudioIdleService.requestRelease()
         lockKeyboard?.stop()
         penRefresh?.stop()
         DistributedNotificationCenter.default().removeObserver(self)
         let wsnc = NSWorkspace.shared.notificationCenter
+        for observer in powerObservers { wsnc.removeObserver(observer) }
+        powerObservers.removeAll()
         if let obs = sessionActiveObserver {
             wsnc.removeObserver(obs)
             sessionActiveObserver = nil
@@ -1122,6 +1157,15 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
 struct OPDTouchControlMain {
     static func main() {
         let args = CommandLine.arguments
+        if args.count == 2 && args[1] == "--sleep-lock-status" {
+            let immediate = OPDNativeSleepPolicy.immediate().map { $0 ? "yes" : "no" } ?? "unknown"
+            print("immediate=\(immediate) owner=\(OPDNativeSleepPolicy.personalConsole())")
+            return
+        }
+        if args.count == 2 && args[1] == "--audio-idle-status" {
+            print(OPDAudioIdlePackage.diagnostic())
+            return
+        }
         if args.count >= 3 && args[1] == "--set-mode" {
             OPDTouchBridge.postRemoteCommand("org.unixnu.opdtouch.SetMode", object: args[2]); return
         }

@@ -112,6 +112,66 @@ SYSCTL_PROC(_kern, OID_AUTO, tb710fu_no_sleep,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     NULL, 0, no_sleep_sysctl, "I", "TB710FU keep-awake mode (1=screen-off only, skip deep standby)");
 
+static int cdc_keep_in_sleep_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)arg1;
+    (void)arg2;
+    int val = tb710fu_cdc_keep_in_sleep_get();
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val < 0 || val > 2) return EINVAL;
+    tb710fu_cdc_keep_in_sleep_set(val);
+    return 0;
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_cdc_keep_in_sleep,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, cdc_keep_in_sleep_sysctl, "I", "USB CDC across sleep: 0=suspend, 1=keep, 2=auto (keep only when USB host connected)");
+
+static int standby_status_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    if (req->newptr) return EPERM;
+    char status[448];
+    const size_t length = tb710fu_standby_status(status, sizeof(status));
+    if (!length) return EAGAIN;
+    return SYSCTL_OUT(req, status, length + 1u);
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_standby_status,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, standby_status_sysctl, "A", "TB710FU backlight uptime and standby transitions");
+
+static int sleep_drain_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    if (req->newptr) return EPERM;
+    char buf[128];
+    const size_t len = tb710fu_sleep_drain_status(buf, sizeof(buf));
+    return SYSCTL_OUT(req, buf, len + 1u);
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_drain,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sleep_drain_sysctl, "A", "TB710FU last system sleep duration and battery telemetry");
+
+static int screen_off_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    int val = tb710fu_backlight_is_off() ? 1 : 0;
+    return SYSCTL_OUT(req, &val, sizeof(val));
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_screen_off,
+    CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, screen_off_sysctl, "I", "TB710FU panel screen-off state (0=on, 1=off)");
+
 static int pen_sysctl SYSCTL_HANDLER_ARGS
 {
     (void)oidp;

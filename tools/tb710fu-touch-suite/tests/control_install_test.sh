@@ -44,6 +44,10 @@ case "${0##*/}" in
             exec /usr/bin/ditto "$@"
         fi ;;
     launchctl)
+        if [[ "$1" == print && "$2" == system/org.unixnu.opd-audio-idle ]]; then
+            [[ -f "$HOME/audio-registered" ]]
+            exit
+        fi
         echo "$1" >>"$HOME/services"
         if [[ "$1" == print ]]; then
             [[ "$2" == */org.unixnu.opd-touch-ui ]] || exit 1
@@ -85,6 +89,15 @@ echo '<!-- saved user agent -->' >>"$agent"
 cp "$agent" "$tmp/old.plist"
 ditto "$app" "$tmp/before.app"
 : >"$HOME/services"
+touch "$HOME/audio-registered"
+reject
+grep -F '锁屏音频省电' "$tmp/output" >/dev/null
+[[ ! -s "$HOME/services" ]]
+diff -qr "$app" "$tmp/before.app"
+cmp "$agent" "$tmp/old.plist"
+clean
+rm "$HOME/audio-registered"
+echo 'PASS active audio service blocks replacement without stopping or changing the agent'
 touch "$HOME/fail-archive"
 reject
 [[ ! -s "$HOME/services" ]]

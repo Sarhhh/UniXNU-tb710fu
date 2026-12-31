@@ -901,6 +901,84 @@ struct OPDLoginStatus: Equatable {
     }
 }
 
+// A switch to loginwindow while powerd parks the display can cancel sleep.
+// Only a matching system resume plus a visible panel ends this hold.
+struct OPDSleepLockCycle {
+    private var announced: TimeInterval?
+    private var eligible = false
+    private var displayWake = false
+    private var nativeRequested = false
+    private(set) var resumed = false
+    private(set) var generation: UInt64 = 0
+    enum Decision: Equatable { case ignore, wait, locked, lock, finish }
+    static func immediate(_ value: Any?) -> Bool? {
+        guard let n = value as? NSNumber, CFGetTypeID(n) == CFNumberGetTypeID(),
+              ["s", "i", "l", "q", "S", "I", "L", "Q"].contains(String(cString: n.objCType)),
+              (0...Int64(Int32.max)).contains(n.int64Value) else { return nil }
+        return n.int64Value == 0
+    }
+
+    func holdsSwitch(now: TimeInterval) -> Bool {
+        guard let start = announced else { return false }
+        return now >= start && now - start < 60
+    }
+
+    mutating func announce(now: TimeInterval, eligible: Bool) -> Bool {
+        guard !holdsSwitch(now: now) || resumed else { return false }
+        generation &+= 1
+        self.eligible = eligible
+        nativeRequested = false
+        resumed = false
+        displayWake = false
+        announced = now
+        return true
+    }
+
+    mutating func systemWake(now: TimeInterval) -> UInt64? {
+        guard holdsSwitch(now: now), !resumed else { return nil }
+        resumed = true
+        return generation
+    }
+
+    mutating func displayChanged(lit: Bool) { displayWake = lit }
+
+    // Lock the existing session as soon as a real resume is in progress.
+    // A native lock can be requested under the system curtain. Switching
+    // consoles there can strand it. A dark wake alone must not light the LCD.
+    mutating func takeNativeRequest(_ ticket: UInt64, now: TimeInterval, panelLit: Bool?,
+                                    owner: Bool, locked: Bool, immediate: Bool?, switching: Bool) -> Bool {
+        guard ticket == generation, resumed, holdsSwitch(now: now), !nativeRequested,
+              eligible, (panelLit ?? displayWake), owner, !locked, immediate == true,
+              !switching else { return false }
+        nativeRequested = true
+        return true
+    }
+
+    mutating func decide(_ ticket: UInt64, now: TimeInterval, panelLit: Bool?, visible: Bool,
+                         owner: Bool, locked: Bool, immediate: Bool?, switching: Bool,
+                         settled: Bool) -> Decision {
+        guard ticket == generation, resumed, holdsSwitch(now: now) else { return .ignore }
+        // The LCD may still be physically dark while CG reports an active screen.
+        guard (panelLit ?? displayWake), visible else { return .wait }
+        // loginwindow can briefly report a lock which disappears on full wake.
+        // Never redirect that transient lock. A visible unlocked session with
+        // an explicit immediate requirement can be locked straight away.
+        if locked && !settled { return .wait }
+        defer { end() }
+        guard owner, !switching else { return .finish }
+        if locked { return .locked }
+        return eligible && !nativeRequested && immediate == true ? .lock : .finish
+    }
+
+    mutating func end() {
+        announced = nil
+        eligible = false
+        resumed = false
+        displayWake = false
+        generation &+= 1
+    }
+}
+
 enum OPDLockWakeAction: Equatable {
     case cancel, redirect
     case retry(after: TimeInterval)

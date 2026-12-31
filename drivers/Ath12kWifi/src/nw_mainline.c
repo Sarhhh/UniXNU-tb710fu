@@ -435,8 +435,12 @@ static void event(unsigned operation, int result, const struct nw_control_view *
     /* Wake the UI even on abort, without publishing partial results as new. */
     bool fresh = false;
     if (!result && dev) { fresh = scan_snapshot(dev); nw_wifi_stats.scans++; }
-    lx_log(6, "wifi: scan done gen=%llu status=%d", (unsigned long long)view->header.generation, result);
     lx_shared_spin_lock(&boundary_lock);
+    /* Pair existing, cumulative WMI counters with this snapshot. An abort
+     * has no new list. Never log the identity or contents of a network. */
+    const u32 seq = !result && dev ? status.scan_seq : 0;
+    const u32 listed5 = seq ? status.listed5 : 0, named5 = seq ? status.named5 : 0;
+    const u32 listed157 = seq ? status.listed157 : 0, named157 = seq ? status.named157 : 0;
     /* Power, join and disconnect can cancel a scan before the worker
      * changes generation. Only that cancellation already owns this reply.
      * A deferred request alone must not hide an independent completion. */
@@ -457,6 +461,12 @@ static void event(unsigned operation, int result, const struct nw_control_view *
       if (status.state == NW_STA_SCANNING) status.state = NW_STA_IDLE;
     }
     lx_shared_spin_unlock(&boundary_lock);
+    lx_log(6, "wifi: scan done gen=%llu status=%d seq=%u fresh=%u publish=%u listed5=%u named5=%u "
+           "listed157=%u named157=%u foreign157=%u rx157=%u",
+           (unsigned long long)view->header.generation, result, seq, fresh, publish,
+           listed5, named5, listed157, named157,
+           __atomic_load_n(&nw_wifi_stats.foreign157, __ATOMIC_RELAXED),
+           __atomic_load_n(&nw_wifi_stats.rx157, __ATOMIC_RELAXED));
     if (cancelled) return;
     if (publish && nw_events.scan_refreshed) nw_events.scan_refreshed();
     else if (nw_events.scan_done) nw_events.scan_done();

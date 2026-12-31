@@ -57,7 +57,7 @@ int main() {
         assert(normal.cpuFloorKHz[i] <= high.cpuFloorKHz[i]);
     }
     assert(low.interactionMs < normal.interactionMs && normal.interactionMs < high.interactionMs);
-    assert(low.idleGpuMs == 40 && normal.idleGpuMs == 16 && high.idleGpuMs == 24);
+    assert(low.idleGpuMs == 64 && normal.idleGpuMs == 32 && high.idleGpuMs == 24);
     assert(low.gpuFloor < normal.gpuFloor && normal.gpuFloor <= high.gpuFloor);
     assert(low.l3FloorKHz < normal.l3FloorKHz && normal.l3FloorKHz < high.l3FloorKHz);
     const auto automatic = gpuTiming(Balanced, true, true, false);
@@ -173,7 +173,7 @@ int main() {
                 assert(sample.holdFloor(d, 39, off, fast) == (hold && !off && d != 1));
                 assert(sample.holdFloor(d, 40, off, fast) == hold);
                 for (int m = Balanced; m <= Performance; ++m) {
-                    const unsigned normalHold = fast ? (m == Performance ? 12u : 7u) : 3u;
+                    const unsigned normalHold = fast ? (m == Performance ? 12u : 4u) : 3u;
                     assert(cpuDownHold(m, off, fast, d == 1) == (off ? 1u : (d == 1 ? 2u : normalHold)));
                 }
             }

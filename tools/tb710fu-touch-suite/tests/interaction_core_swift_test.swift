@@ -58,6 +58,64 @@ struct InteractionCoreSwiftTest {
     }
 
     private static func testLockAndFocusScheduling() {
+        let immediate = OPDSleepLockCycle.immediate
+        check(immediate(NSNumber(value: 0)) == true, "explicit immediate requirement")
+        check(immediate(NSNumber(value: 3)) == false, "honor deferred lock")
+        check(immediate(NSNumber(value: Int32.max)) == false, "honor never")
+        check(immediate(nil) == nil && immediate("0") == nil && immediate(false) == nil, "no implicit lock policy")
+        check(immediate(-1) == nil && immediate(0.0) == nil, "malformed grace period")
+        var cycle = OPDSleepLockCycle()
+        func checkWake(_ ticket: UInt64, _ lit: Bool? = true, visible: Bool = true, owner: Bool = true,
+                       locked: Bool = false, grace: Bool? = true, switching: Bool = false,
+                       settled: Bool = true) -> OPDSleepLockCycle.Decision {
+            cycle.decide(ticket, now: 12, panelLit: lit, visible: visible, owner: owner,
+                         locked: locked, immediate: grace, switching: switching, settled: settled)
+        }
+        check(cycle.systemWake(now: 9) == nil, "ordinary display sleep")
+        check(cycle.announce(now: 10, eligible: true) && cycle.holdsSwitch(now: 10), "hold first")
+        check(!cycle.announce(now: 11, eligible: true), "deduplicate system sleep")
+        cycle.displayChanged(lit: true)
+        check(checkWake(cycle.generation) == .ignore, "no handoff on a stray early display wake")
+        let firstTicket = cycle.systemWake(now: 11)!
+        check(cycle.systemWake(now: 11) == nil, "deduplicate system resume")
+        check(checkWake(firstTicket, false) == .wait, "physical LCD still blank")
+        check(checkWake(firstTicket, visible: false) == .wait, "curtain still on screen")
+        check(checkWake(firstTicket, locked: true, settled: false) == .wait, "transient lock")
+        check(checkWake(firstTicket) == .lock && checkWake(firstTicket) == .ignore, "one native lock")
+        func resume(_ enabled: Bool = true) -> UInt64 {
+            check(cycle.announce(now: 10, eligible: enabled), "new cycle")
+            return cycle.systemWake(now: 11)!
+        }
+        let reversed = resume()
+        func request(_ ticket: UInt64, _ lit: Bool?, owner: Bool = true, locked: Bool = false,
+                     grace: Bool? = true, switching: Bool = false) -> Bool {
+            cycle.takeNativeRequest(ticket, now: 12, panelLit: lit, owner: owner,
+                                    locked: locked, immediate: grace, switching: switching)
+        }
+        check(!request(reversed, false) && !request(reversed, nil), "no native request in dark wake")
+        check(!request(reversed, true, locked: true) && !request(reversed, true, owner: false),
+              "do not ask twice or lock another console")
+        check(!request(reversed, true, grace: false) && !request(reversed, true, grace: nil)
+              && !request(reversed, true, switching: true), "policy must still apply at wake")
+        check(request(reversed, true) && !request(reversed, true), "one early native lock per wake")
+        check(checkWake(reversed, visible: false) == .wait, "never switch under a curtain")
+        check(checkWake(reversed, nil) == .wait, "older kernel waits for display notification")
+        cycle.displayChanged(lit: true)
+        check(checkWake(reversed, nil, locked: true) == .locked, "already locked")
+        check(!request(reversed, true), "expired tickets cannot lock")
+        let pending = resume()
+        check(request(pending, true) && checkWake(pending) == .finish, "no double native lock")
+        check(checkWake(resume(), grace: false) == .finish, "respect delayed setting")
+        check(checkWake(resume(), grace: nil) == .finish, "unknown policy")
+        check(checkWake(resume(), owner: false) == .finish, "other console")
+        check(checkWake(resume(), switching: true) == .finish, "existing handoff")
+        check(checkWake(resume(false)) == .finish, "no new lock for previously locked console")
+        let staleTicket = resume()
+        cycle.end()
+        check(checkWake(staleTicket) == .ignore, "session departure cancels retry")
+        check(cycle.announce(now: 13, eligible: true) && cycle.holdsSwitch(now: 72.9), "fresh hold")
+        check(!cycle.holdsSwitch(now: 73) && cycle.announce(now: 74, eligible: true), "abandoned sleep")
+        print("PASS immediate sleep lock: zero grace, confirmed LCD, session, system and display ordering")
         check(OPDLoginStatus().coldBoot == .unknown, "missing login fields")
         check(OPDLoginStatus(system: true, boot: nil, used: false).coldBoot == .unknown, "old daemon")
         check(OPDLoginStatus(system: false, boot: true, used: false).coldBoot == .inactive, "system login off")

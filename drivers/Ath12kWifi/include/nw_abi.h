@@ -119,6 +119,8 @@ int nw_wifi_connect(const uint8_t *ssid, size_t len, const uint8_t *bssid, const
 void nw_wifi_disconnect(void);
 int nw_wifi_disconnect_pending(void); /* Until worker teardown and publication, or a radio reset. */
 void nw_wifi_power(int enabled);                  /* queue radio on/off on the wireless worker */
+/* Wireless worker only. A one-shot ordering preference, never a channel restriction. */
+void nw_wifi_prefer_resume_channel(uint32_t mhz);
 int nw_wifi_tx(const uint8_t *eth, size_t len);                          /* 0 queued */
 /* A successful queue takes ownership; release runs once on the wireless worker.
  * A rejected queue leaves ownership with the caller. No payload copy here. */

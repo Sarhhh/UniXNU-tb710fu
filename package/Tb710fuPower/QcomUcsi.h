@@ -109,6 +109,13 @@ static inline QcomUcsiPowerRole ucsi_power_role(const struct QcomUcsi *u) {
     /* Type-C data host and power source are independent on a powered dock. */
     return u->status & (1u << 20) ? kUcsiPowerSource : kUcsiPowerSink;
 }
+// A polling hint only. Never treat it as permission for a role swap or
+// charging decision. A pending change can make the last status stale.
+static inline bool ucsi_idle_detached(const struct QcomUcsi *u) {
+    return u->state == kUcsiReady && u->status_reads && !u->polling &&
+        !u->change_pending && !u->change_read && !u->optional_notify &&
+        !u->refresh_due && !u->refreshing && ucsi_power_role(u) == kUcsiPowerDetached;
+}
 static inline bool ucsi_pd_sink(const struct QcomUcsi *u) {
     const uint32_t position = u->rdo >> 28;
     return ucsi_power_role(u) == kUcsiPowerSink &&

@@ -25,6 +25,14 @@ codesign --verify --deep --strict "$source_app"
 [[ ! -e "$legacy" ]] || check_id "$legacy" com.tb710fu.controls
 [[ -w "$apps" && ! -L "$app" && ! -L "$legacy" ]]
 [[ ! -e "/Library/LaunchAgents/$label.plist" ]] || { echo "System agent already owns $label" >&2; exit 1; }
+# A running system service would continue to use the previous executable
+# across a GUI-only rollback. Keep its registration under the user's control.
+audio_label=org.unixnu.opd-audio-idle
+if [[ -f "$app/Contents/Library/LaunchDaemons/$audio_label.plist" ]] &&
+    launchctl print "system/$audio_label" >/dev/null 2>&1; then
+    echo "请先在原版 OPD 的音频页关闭「锁屏音频省电」，确认关闭后再更新。" >&2
+    exit 1
+fi
 mkdir -p "$agents" "$HOME/Library/Application Support/OPDTouchControl"
 backup="$(mktemp -d "$HOME/Library/Application Support/OPDTouchControl/previous.XXXXXXXX")"
 echo "Backup $backup"

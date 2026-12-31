@@ -89,6 +89,7 @@ final class OPDTelemetryStore: ObservableObject {
     let penConnection = LenovoPenConnection()
     let penPressureTest = TBPenPressureTest()
     let penAssist = TBPenAssistModel()
+    let audioOutput = TBOutputModel()
     @Published private(set) var penStatus = TBPenStatus()
     @Published var penNotices = UserDefaults.standard.object(forKey: "TB.penNotices") as? Bool ?? true {
         didSet {
@@ -462,6 +463,7 @@ final class OPDTelemetryStore: ObservableObject {
     }
 
     func reconcilePolling() {
+        audioOutput.polling.pageVisible = windowNeedsSamples && mainWindowSection == .audio && desktopSuspensions.isEmpty
         if !windowNeedsSamples || mainWindowSection != .pen { penPressureTest.stop() }
         let desired: Int
         // Only Overview draws subsystem graphs. Editing text, touch settings
@@ -490,6 +492,7 @@ final class OPDTelemetryStore: ObservableObject {
     }
 
     func stop() {
+        audioOutput.polling.pageVisible = false
         penAssist.follow(pen: false, paused: true)
         penPressureTest.stop()
         if penStarted && readPenBattery { TBPenBattery.shared.stop() }

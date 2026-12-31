@@ -4,6 +4,12 @@ import AppKit
 import SwiftUI
 import CoreAudio
 
+private struct IdleStatusPreview: OPDAudioIdleSystem {
+    let value: OPDAudioIdleStatus
+    func status() async -> OPDAudioIdleStatus { value }
+    func setRegistered(_ enable: Bool) async throws { preconditionFailure("registration in preview") }
+}
+
 @main
 struct TBAudioViewTest {
     @MainActor static func main() throws {
@@ -15,7 +21,13 @@ struct TBAudioViewTest {
         for (theme, width, selected) in [("light", 525, 1), ("dark", 410, 2)] {
             let dp = TBDpSound(preferred: true, status: status)
             let mock = TBAudioSnapshot(devices: [board, usb], selection: UInt32(selected), dp: dp)
-            let view = NSHostingView(rootView: TBOutputPanel(model: TBOutputModel(snapshot: mock)))
+            let expected: OPDAudioIdleStatus = theme == "light" ? .enabled : .pending
+            let service = OPDAudioIdleService(system: IdleStatusPreview(value: expected),
+                                              release: { preconditionFailure("release in preview") },
+                                              openSettings: { preconditionFailure("settings in preview") })
+            service.refresh()
+            let model = TBOutputModel(snapshot: mock, idleService: service)
+            let view = NSHostingView(rootView: TBOutputPanel(model: model))
             let rect = NSRect(x: 0, y: 0, width: width, height: 530)
             view.appearance = NSAppearance(named: theme == "light" ? .aqua : .darkAqua)
             let window = NSWindow(contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
@@ -26,6 +38,7 @@ struct TBAudioViewTest {
             view.layoutSubtreeIfNeeded()
             RunLoop.main.run(until: Date().addingTimeInterval(0.15))
             view.layoutSubtreeIfNeeded()
+            precondition(service.status == expected && !service.busy && model.polling.task == nil)
             guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { fatalError("bitmap") }
             view.cacheDisplay(in: view.bounds, to: rep)
             let data = rep.representation(using: .png, properties: [:])!

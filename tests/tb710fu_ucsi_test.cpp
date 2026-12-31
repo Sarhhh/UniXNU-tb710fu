@@ -200,6 +200,23 @@ static void test_contract_refresh(uint32_t bytes) {
     assert(u.polling && !u.rdo && !u.refreshing && ucsi_power_role(&u) == kUcsiPowerSource);
     run(u, p, ucsi_tick(&u, out), out);
     assert(u.state == kUcsiReady && ucsi_power_role(&u) == kUcsiPowerDetached);
+    assert(ucsi_idle_detached(&u));
+    for (unsigned n = 0; n < 10; ++n) {
+        auto stale = u;
+        switch (n) {
+            case 0: stale.change_read = 1; break;
+            case 1: stale.change_pending = 1; break;
+            case 2: stale.polling = 1; break;
+            case 3: stale.status_valid = 0; break;
+            case 4: stale.connected = 1; break;
+            case 5: stale.refresh_due = true; break;
+            case 6: stale.refreshing = true; break;
+            case 7: stale.optional_notify = true; break;
+            case 8: stale.state = kUcsiFailed; break;
+            case 9: stale.status_reads = 0; break;
+        }
+        assert(!ucsi_idle_detached(&stale));
+    }
     assert(p.log.back() == kUcsiAckChange && u.changes == 1);
     // Real connector events win over a pending refresh even if discovered
     // during the periodic status command. Only the real event gets ACK_CC_CI.

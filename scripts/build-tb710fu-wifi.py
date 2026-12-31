@@ -289,6 +289,7 @@ def build_ath12k(module, out_dir, target):
         '_nw_wifi_start', '_nw_wifi_step', '_nw_wifi_stop', '_nw_wifi_stats', '_nw_wifi_set_events',
         '_nw_wifi_menu_scan_names', '_nw_wifi_region_get', '_nw_wifi_region_request',
         '_nw_wifi_region_prefer',
+        '_nw_wifi_prefer_resume_channel',
         '_nw_wifi_scan', '_nw_wifi_menu_scan', '_nw_wifi_scan_frequencies', '_nw_wifi_menu_scan_frequencies', '_nw_wifi_bss_count', '_nw_wifi_bss_cache_fresh', '_nw_wifi_bss_get', '_nw_wifi_connect', '_nw_wifi_disconnect',
         '_nw_wifi_bss_clear', '_nw_wifi_bss_rewind', '_nw_wifi_bss_next', '_nw_wifi_bss_current',
         '_nw_wifi_bss_reserve', '_nw_wifi_bss_retry',

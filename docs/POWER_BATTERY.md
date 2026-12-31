@@ -15,6 +15,10 @@ sysctl kern.tb710fu_power_mode
 
 The LaunchDaemon `/Library/LaunchDaemons/com.tb710fu.power-mode.plist` starts before login and keeps `kern.tb710fu_power_mode` synchronized with `pmset` changes.
 
+Use the [field tools](../tools/tb710fu-field/README.md#battery-only-idle-and-sleep-intervals)
+to compare two battery samples from one boot. `tb710fu-compare --idle`
+reports elapsed and awake time separately and checks the publication clocks.
+
 ## 2. Battery & Charger Hardware Architecture
 
 Publish `AppleRawExternalConnected` alongside `ExternalConnected` whenever

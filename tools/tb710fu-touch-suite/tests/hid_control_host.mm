@@ -4,6 +4,7 @@
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <IOKit/hid/IOHIDManager.h>
+#include <sys/sysctl.h>
 #include <atomic>
 #include <cassert>
 #include <initializer_list>
@@ -109,10 +110,24 @@ static TB710FURotationMode fakeSnapshot(CGDirectDisplayID) { return {}; }
 static int32_t simulatedDegrees;
 static double fakeRotation(CGDirectDisplayID) { return simulatedDegrees; }
 static bool panelAsleep, panelMirrored;
+static CGDirectDisplayID fakePanel = 0xdeadU;
+static const char *backlightReport;
+static unsigned snapshotReads;
+static int fakeSysctl(const char *name, void *data, size_t *n, void *, size_t) {
+    if (strcmp(name, "kern.tb710fu_standby_status")) return -1;
+    ++snapshotReads;
+    if (!backlightReport) return -1; // Older kernel without the board snapshot.
+    size_t bytes = strlen(backlightReport) + 1;
+    assert(*n >= bytes);
+    memcpy(data, backlightReport, bytes);
+    *n = bytes;
+    return 0;
+}
 static int simulatedTurn = -1;
 static unsigned sampleReads;
 static int fakeQuarterTurn() { ++sampleReads; return simulatedTurn; }
-#define tb710fuBuiltinDisplayID() (0xdeadU)
+#define tb710fuBuiltinDisplayID() (fakePanel)
+#define sysctlbyname fakeSysctl
 #define tbReadQuarterTurn fakeQuarterTurn
 #define tbRotationSnapshot fakeSnapshot
 #define CGDisplayRotation fakeRotation
@@ -125,6 +140,7 @@ static int fakeQuarterTurn() { ++sampleReads; return simulatedTurn; }
 #define IOHIDDeviceGetReport fakeGet
 #define IOHIDDeviceSetReport fakeSet
 #import "../OPDTouchControl/OPDHidBridge.mm"
+#undef sysctlbyname
 
 extern "C" void opd_reload_control_center(bool) { assert(false); }
 
@@ -498,6 +514,52 @@ static void testSleepTimers() {
     assert(imu.valid && prefs.valid);
     [bridge onDirectTouchWake:wake];
     assert(imu == fast() && prefs == slow());
+    const unsigned before = sampleReads;
+    [bridge onDirectTouchSleep:[NSNotification notificationWithName:NSWorkspaceWillSleepNotification object:nil]];
+    NSNotification *system = [NSNotification notificationWithName:NSWorkspaceDidWakeNotification object:nil];
+    panelAsleep = true;
+    [bridge onDirectTouchWake:system];
+    prefs = slow();
+    assert(!fast() && prefs.valid && sampleReads == before);
+    panelAsleep = false;
+    backlightReport = "v=1 off=1 edges=5";
+    [bridge onDirectTouchWake:system];
+    [bridge updateOrientationTimer];
+    assert(!fast() && slow() == prefs && sampleReads == before);
+    assert([[bridge valueForKey:@"manualTurn"] intValue] == 2);
+    backlightReport = "v=1 off=0 edges=6";
+    fakePanel = 0;
+    [bridge onDirectTouchWake:wake];
+    assert(!fast() && slow() == prefs && sampleReads == before);
+    fakePanel = 0xdeadU;
+    panelMirrored = true;
+    [bridge updateOrientationTimer];
+    assert(!fast() && sampleReads == before);
+    panelMirrored = false;
+    [bridge onScreenParametersChanged:[NSNotification notificationWithName:
+        NSApplicationDidChangeScreenParametersNotification object:nil]];
+    imu = fast();
+    assert(imu.valid && prefs == slow() && sampleReads == before + 1);
+    const unsigned reads = snapshotReads;
+    [imu fire];
+    assert(sampleReads == before + 2 && snapshotReads == reads);
+    backlightReport = "v=1 off=1 edges=7";
+    [bridge updateOrientationTimerForPanel:fakePanel];
+    [imu fire];
+    assert(!fast() && !imu.valid && slow() == prefs && sampleReads == before + 2);
+    backlightReport = "v=1 off=10 edges=7";
+    [bridge updateOrientationTimer];
+    imu = fast();
+    assert(imu.valid && sampleReads == before + 3);
+    consoleSession = false;
+    [bridge pollKernelModeAndPrefsLight];
+    assert(!fast() && !imu.valid && prefs.valid);
+    consoleSession = true;
+    backlightReport = nullptr;
+    [bridge updateOrientationTimer];
+    imu = fast();
+    assert(imu.valid && prefs == slow() && sampleReads == before + 4);
+    puts("PASS LCD: dark wake, physical blank, missing panel, mirror, relight, missed lock and legacy kernel");
     [bridge setRotationLockedValue:YES];
     assert(!imu.valid && !fast() && prefs == slow());
     [bridge onDirectTouchSleep:sleep];

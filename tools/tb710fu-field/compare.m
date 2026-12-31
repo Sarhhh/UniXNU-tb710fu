@@ -4,6 +4,7 @@
 #import <mach-o/dyld.h>
 #include <assert.h>
 #include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -39,7 +40,7 @@ static NSString *checkedUUID(id value) {
     return u.UUIDString;
 }
 
-static NSNumber *counter(NSDictionary *d, NSString *path) {
+static NSNumber *unsignedField(NSDictionary *d, NSString *path, uint64_t maximum) {
     id node = d;
     for (NSString *key in [path componentsSeparatedByString:@"."]) {
         if (![node isKindOfClass:NSDictionary.class]) return nil;
@@ -47,9 +48,192 @@ static NSNumber *counter(NSDictionary *d, NSString *path) {
     }
     if (![node isKindOfClass:NSNumber.class] ||
         CFGetTypeID((__bridge CFTypeRef)node) == CFBooleanGetTypeID() ||
-        [node doubleValue] < 0 || [node doubleValue] > UINT32_MAX ||
-        [node doubleValue] != [node unsignedIntValue]) return nil;
+        [node doubleValue] < 0 || [node doubleValue] > maximum ||
+        [node doubleValue] != [node unsignedLongLongValue]) return nil;
     return node;
+}
+
+static NSNumber *counter(NSDictionary *d, NSString *path) {
+    return unsignedField(d, path, UINT32_MAX);
+}
+
+static NSDictionary *batteryEndpoint(NSDictionary *sample) {
+    NSArray *rows = sample[@"power"];
+    if (![counter(sample, @"schema") isEqual:@1] ||
+        sample[@"boardEvidence"] != (__bridge id)kCFBooleanTrue ||
+        ![sample[@"timestamp"] isKindOfClass:NSString.class] ||
+        ![rows isKindOfClass:NSArray.class] || rows.count != 1 ||
+        ![rows[0] isKindOfClass:NSDictionary.class]) return nil;
+    NSDictionary *p = rows[0];
+    for (NSString *key in @[@"ExternalConnected", @"AppleRawExternalConnected", @"IsCharging"])
+        if (p[key] != (__bridge id)kCFBooleanFalse) return nil;
+    id net = p[@"batteryNetMw"];
+    if ([net isKindOfClass:NSNumber.class] && [net doubleValue] > 0) return nil;
+    NSNumber *usb = counter(p, @"Tb710fuUsbInputStatus");
+    id role = p[@"powerRole"];
+    if (role && role != NSNull.null && ![role isEqual:@"disconnected"]) return nil;
+    // Offline GET, or an unknown GET with independent UCSI disconnect evidence.
+    if (![usb isEqual:@1] && !([usb isEqual:@0] && [role isEqual:@"disconnected"])) return nil;
+    if (!counter(p, @"Tb710fuPowerCycle").unsignedIntValue ||
+        !counter(p, @"Tb710fuNotifyUsbCount")) return nil;
+    return p;
+}
+
+static NSNumber *increment(NSDictionary *x, NSDictionary *y, NSString *key) {
+    NSNumber *a = counter(x, key), *b = counter(y, key);
+    if (!a || !b || a.unsignedIntValue > b.unsignedIntValue) return nil;
+    return @(b.unsignedIntValue - a.unsignedIntValue);
+}
+
+// Isolate guard evidence from the actual platform entry and sleep clocks.
+// Do not silently count a mid-run toggle or a missed close as a success.
+static NSDictionary *penInterval(NSDictionary *x, NSDictionary *y) {
+    if (![counter(x, @"v") isEqual:@1] || ![counter(y, @"v") isEqual:@1] ||
+        ![counter(x, @"changes") isEqual:counter(y, @"changes")]) return nil;
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    for (NSString *key in @[@"enabled", @"ready", @"pen", @"active", @"pending"]) {
+        NSNumber *left = unsignedField(x,key,1), *right = unsignedField(y,key,1);
+        if (!left || !right) return nil;
+        out[[key stringByAppendingString:@"_start"]] = left;
+        out[[key stringByAppendingString:@"_end"]] = right;
+    }
+    if (![x[@"enabled"] isEqual:y[@"enabled"]]) return nil;
+    for (NSString *key in @[@"starts", @"attempts", @"missing", @"rejected", @"busy",
+                            @"acquired", @"released", @"expired", @"tickles"]) {
+        NSNumber *delta = increment(x,y,key);
+        if (!delta) return nil;
+        out[key] = delta;
+    }
+    const BOOL settled = ![x[@"active"] boolValue] && ![y[@"active"] boolValue] &&
+        ![x[@"pending"] boolValue] && ![y[@"pending"] boolValue] &&
+        [out[@"acquired"] isEqual:out[@"released"]];
+    out[@"settled"] = settled ? @YES : @NO;
+    if ([out[@"attempts"] unsignedIntValue]) {
+        out[@"last"] = counter(y, @"last") ?: NSNull.null;
+        out[@"latency_us"] = counter(y, @"latency_us") ?: NSNull.null;
+    }
+    return out;
+}
+
+// Driver uptime and physical backlight transitions. The two snapshots are
+// read separately, so use the driver's own clock for the lit/dark split.
+// Missing panel evidence does not invalidate a battery measurement.
+static NSDictionary *standbyInterval(NSDictionary *x, NSDictionary *y, double start, double end) {
+    const uint64_t exact = (1ull << 53) - 1;
+    if (![counter(x, @"v") isEqual:@1] || ![counter(y, @"v") isEqual:@1] ||
+        ![counter(x, @"failures") isEqual:counter(y, @"failures")]) return nil;
+    NSNumber *a = unsignedField(x, @"awake_ms", exact), *b = unsignedField(y, @"awake_ms", exact);
+    NSNumber *c = unsignedField(x, @"dark_ms", exact), *d = unsignedField(y, @"dark_ms", exact);
+    if (!a || !b || !c || !d || fabs(a.doubleValue-start) > 250 || fabs(b.doubleValue-end) > 250 ||
+        c.doubleValue > a.doubleValue || d.doubleValue > b.doubleValue) return nil;
+    const double awakeMs = b.doubleValue - a.doubleValue;
+    double darkMs = d.doubleValue - c.doubleValue;
+    if (awakeMs < 0 || darkMs < 0 || darkMs > awakeMs + 1) return nil;
+    if (darkMs > awakeMs) darkMs = awakeMs;
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    for (NSString *key in @[@"edges", @"keep_changes", @"requests", @"will", @"cancel",
+                              @"entries", @"restores", @"powered"]) {
+        NSNumber *left = counter(x, key), *right = counter(y, key);
+        if (!left || !right || left.unsignedIntValue > right.unsignedIntValue) return nil;
+        out[key] = @(right.unsignedIntValue - left.unsignedIntValue);
+    }
+    for (NSString *key in @[@"off", @"keep", @"ready"]) {
+        NSNumber *left = unsignedField(x,key,1), *right = unsignedField(y,key,1);
+        if (!left || !right) return nil;
+        out[[key stringByAppendingString:@"_start"]] = left;
+        out[[key stringByAppendingString:@"_end"]] = right;
+    }
+    if (([out[@"edges"] unsignedIntValue] & 1) != ([x[@"off"] unsignedIntValue] ^ [y[@"off"] unsignedIntValue]) ||
+        ([out[@"keep_changes"] unsignedIntValue] & 1) != ([x[@"keep"] unsignedIntValue] ^ [y[@"keep"] unsignedIntValue])) return nil;
+    if (![out[@"edges"] unsignedIntValue] && fabs(darkMs - ([x[@"off"] boolValue] ? awakeMs : 0)) > 1) return nil;
+    out[@"pogo_dark_waits"] = increment(x,y,@"pogo_dark_waits") ?: NSNull.null;
+    out[@"dark_awake_seconds"] = @(darkMs / 1000.);
+    out[@"lit_awake_seconds"] = @((awakeMs - darkMs) / 1000.);
+    return out;
+}
+
+// Use only counters known to both endpoints. Reject wrap, partial records
+// and older formats independently of battery and backlight observations.
+static NSDictionary *idleCounters(NSDictionary *a, NSDictionary *b) {
+    if (![counter(a, @"v") isEqual:@1] || ![counter(b, @"v") isEqual:@1]) return nil;
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+    NSArray *wide = @[@"csw", @"idle_filtered", @"quantum_up", @"initiated_rises"];
+    NSArray *small = @[@"lit_quiet_waits", @"short_frame_tails", @"cpu_dark_long", @"cpu_dark_short",
+                       @"sparse_samples", @"display_rises", @"gpu_dark", @"burst_waits", @"quiet_waits",
+                       @"wifi_dark", @"ssc_dark_long", @"ssc_dark_retry"];
+    for (NSString *key in [wide arrayByAddingObjectsFromArray:small]) {
+        const uint64_t max = [wide containsObject:key] ? (1ull << 53) - 1 : UINT32_MAX;
+        NSNumber *left = unsignedField(a, key, max), *right = unsignedField(b, key, max);
+        if (!left || !right || left.unsignedLongLongValue > right.unsignedLongLongValue) return nil;
+        d[key] = @(right.unsignedLongLongValue - left.unsignedLongLongValue);
+    }
+    if (a[@"cdc_dark_waits"] || b[@"cdc_dark_waits"])
+        d[@"cdc_dark_waits"] = increment(a,b,@"cdc_dark_waits") ?: NSNull.null;
+    return d;
+}
+
+// Two --power endpoints only. Never monitor from inside a sleep window.
+// Rates use the whole interval, including the awake time at either end.
+static NSDictionary *idleInterval(NSDictionary *a, NSDictionary *b) {
+    NSDictionary *x = batteryEndpoint(a), *y = batteryEndpoint(b);
+    NSString *kernel = checkedUUID(a[@"kernel"]), *boot = checkedUUID(a[@"boot"]);
+    NSNumber *mode = unsignedField(a, @"powerMode", 2);
+    if (!x || !y || ![kernel isEqual:checkedUUID(b[@"kernel"])] ||
+        ![boot isEqual:checkedUUID(b[@"boot"])] || ![mode isEqual:counter(b, @"powerMode")] ||
+        [y[@"Tb710fuPowerCycle"] unsignedIntValue] <= [x[@"Tb710fuPowerCycle"] unsignedIntValue] ||
+        ![x[@"Tb710fuNotifyUsbCount"] isEqual:y[@"Tb710fuNotifyUsbCount"]]) return nil;
+    NSISO8601DateFormatter *fmt = [NSISO8601DateFormatter new];
+    fmt.formatOptions = NSISO8601DateFormatWithInternetDateTime | NSISO8601DateFormatWithFractionalSeconds;
+    NSDate *start = [fmt dateFromString:a[@"timestamp"]], *end = [fmt dateFromString:b[@"timestamp"]];
+    if (!start || !end || [end compare:start] != NSOrderedDescending) return nil;
+    const uint64_t exact = (1ull << 53) - 1;
+    NSNumber *c0 = unsignedField(a, @"clocks.continuousMs", exact), *c1 = unsignedField(b, @"clocks.continuousMs", exact);
+    NSNumber *u0 = unsignedField(a, @"clocks.awakeMs", exact), *u1 = unsignedField(b, @"clocks.awakeMs", exact);
+    if (!c0 || !c1 || !u0 || !u1) return nil;
+    double elapsed = (c1.doubleValue - c0.doubleValue) / 1000.0;
+    double awake = (u1.doubleValue - u0.doubleValue) / 1000.0;
+    const double wall = [end timeIntervalSinceDate:start];
+    if (elapsed <= 0 || awake < 0 || awake > elapsed + 0.002 || fabs(wall - elapsed) > 2.) return nil;
+    if (awake > elapsed) awake = elapsed; // paired clock rounding
+    // Older kernels do not stamp the completed publication. Accept two
+    // legacy endpoints, never a partial stamp or a pair of mixed vintages.
+    NSNumber *age0 = nil, *age1 = nil;
+    NSString *seal = @"Tb710fuPowerSampleContinuousMs", *up = @"Tb710fuPowerSampleAwakeMs";
+    if (x[seal] || x[up] || y[seal] || y[up]) {
+        NSNumber *s0 = unsignedField(x, seal, exact), *s1 = unsignedField(y, seal, exact);
+        NSNumber *w0 = unsignedField(x, up, exact), *w1 = unsignedField(y, up, exact);
+        if (!s0.unsignedLongLongValue || !s1.unsignedLongLongValue || !w0 || !w1 ||
+            s1.doubleValue <= s0.doubleValue || w1.doubleValue < w0.doubleValue) return nil;
+        double d0 = c0.doubleValue - s0.doubleValue, d1 = c1.doubleValue - s1.doubleValue;
+        double v0 = u0.doubleValue - w0.doubleValue, v1 = u1.doubleValue - w1.doubleValue;
+        // A fresh cycle can still predate the latest wake. Require both
+        // clocks to have advanced equally since publication (2 ms rounding).
+        if (d0 < 0 || d1 < 0 || v0 < 0 || v1 < 0 || d0 > 90000 || d1 > 90000 ||
+            fabs(d0 - v0) > 2 || fabs(d1 - v1) > 2) return nil;
+        age0 = @((uint64_t)d0);
+        age1 = @((uint64_t)d1);
+    }
+    NSNumber *r0 = counter(x, @"gauge.RemainingCapacity"), *r1 = counter(y, @"gauge.RemainingCapacity");
+    NSNumber *f0 = counter(x, @"gauge.FullChargeCapacity"), *f1 = counter(y, @"gauge.FullChargeCapacity");
+    NSNumber *p0 = unsignedField(x, @"gauge.StateOfCharge", 100), *p1 = unsignedField(y, @"gauge.StateOfCharge", 100);
+    NSNumber *loss = nil, *rate = nil, *points = nil;
+    if (r0 && r1 && f0.unsignedIntValue && f1.unsignedIntValue &&
+        r0.unsignedIntValue <= f0.unsignedIntValue && r1.unsignedIntValue <= f1.unsignedIntValue) {
+        loss = @(r0.longLongValue - r1.longLongValue);
+        if (loss.longLongValue > 0) rate = @(loss.doubleValue * 3600.0 / elapsed);
+    }
+    if (p0 && p1) points = @(p0.intValue - p1.intValue);
+    if (!loss && !points) return nil;
+    return @{@"schema":@1, @"type":@"battery-interval", @"kernel":kernel, @"powerMode":mode,
+             @"standby":standbyInterval(a[@"standby"], b[@"standby"], u0.doubleValue, u1.doubleValue) ?: NSNull.null,
+             @"penSleep":penInterval(a[@"penSleep"], b[@"penSleep"]) ?: NSNull.null,
+             @"idleStats":idleCounters(a[@"idleStats"], b[@"idleStats"]) ?: NSNull.null,
+             @"seconds":@(elapsed), @"awake_seconds":@(awake), @"reported_sleep_seconds":@(elapsed - awake),
+             @"wall_seconds":@(wall), @"gauge_loss_mah":loss ?: NSNull.null,
+             @"sample_age_start_ms":age0 ?: NSNull.null, @"sample_age_end_ms":age1 ?: NSNull.null,
+             @"interval_mah_per_hour":rate ?: NSNull.null, @"gauge_loss_points":points ?: NSNull.null,
+             @"system_percent_start":unsignedField(x, @"systemPercent", 100) ?: NSNull.null,
+             @"system_percent_end":unsignedField(y, @"systemPercent", 100) ?: NSNull.null};
 }
 
 // Compare allowlisted, monotonically increasing counters within ONE boot.
@@ -94,6 +278,8 @@ static NSDictionary *delta(NSDictionary *a, NSDictionary *b) {
         }
         values[section] = fields;
     }
+    values[@"idleStats"] = idleCounters(a[@"idleStats"], b[@"idleStats"]) ?: NSNull.null;
+    values[@"penSleep"] = penInterval(a[@"penSleep"], b[@"penSleep"]) ?: NSNull.null;
     return @{@"schema":@1, @"kernel":kernel, @"seconds":@([end timeIntervalSinceDate:start]),
              @"delta":values, @"type":@"same-boot-counters"};
 }
@@ -178,7 +364,159 @@ static NSDictionary *bench(void) {
         @"camera":camera, @"iris":iris};
 }
 
+static void idleTest(void) {
+    NSDictionary *row = @{@"Tb710fuPowerCycle":@20, @"Tb710fuNotifyUsbCount":@3,
+        @"ExternalConnected":@NO, @"AppleRawExternalConnected":@NO, @"IsCharging":@NO,
+        @"Tb710fuUsbInputStatus":@1, @"powerRole":@"disconnected", @"systemPercent":@80,
+        @"gauge":@{@"RemainingCapacity":@4000, @"FullChargeCapacity":@5000, @"StateOfCharge":@80}};
+    NSDictionary *a = @{@"schema":@1, @"boardEvidence":@YES, @"boot":NSUUID.UUID.UUIDString,
+        @"kernel":NSUUID.UUID.UUIDString, @"power":@[row], @"powerMode":@0,
+        @"timestamp":@"2026-01-01T00:00:00.000Z",
+        @"clocks":@{@"continuousMs":@5000000000ull, @"awakeMs":@60000}};
+    NSMutableDictionary *b = [a mutableCopy], *last = [row mutableCopy];
+    b[@"timestamp"] = @"2026-01-01T02:00:00.000Z";
+    b[@"clocks"] = @{@"continuousMs":@5007200000ull, @"awakeMs":@80000};
+    b[@"power"] = @[last];
+    assert(!idleInterval(a, b)); // stale battery cycle
+    last[@"Tb710fuPowerCycle"] = @23;
+    last[@"systemPercent"] = @77;
+    last[@"gauge"] = @{@"RemainingCapacity":@3880, @"FullChargeCapacity":@5000, @"StateOfCharge":@78};
+    NSDictionary *out = idleInterval(a, b);
+    assert([out[@"reported_sleep_seconds"] isEqual:@7180] && [out[@"awake_seconds"] isEqual:@20]);
+    assert(out[@"standby"] == NSNull.null);
+    assert(out[@"idleStats"] == NSNull.null);
+    assert(out[@"penSleep"] == NSNull.null);
+    NSDictionary *pen0 = @{@"v":@1, @"enabled":@1, @"ready":@1, @"active":@0, @"pending":@0, @"pen":@1,
+        @"changes":@3, @"starts":@2, @"attempts":@2, @"missing":@0, @"rejected":@1, @"busy":@0,
+        @"acquired":@1, @"released":@1, @"expired":@0, @"tickles":@3, @"last":@5, @"latency_us":@1700};
+    NSMutableDictionary *pen1 = [pen0 mutableCopy];
+    [pen1 addEntriesFromDictionary:@{@"starts":@3, @"attempts":@3, @"acquired":@2, @"active":@1, @"tickles":@5}];
+    assert(penInterval(pen0, pen1)[@"settled"] == (__bridge id)kCFBooleanFalse);
+    pen1[@"active"] = @0;
+    assert(penInterval(pen0, pen1)[@"settled"] == (__bridge id)kCFBooleanFalse);
+    pen1[@"released"] = @2;
+    assert(penInterval(pen0, pen1)[@"settled"] == (__bridge id)kCFBooleanTrue &&
+           [penInterval(pen0, pen1)[@"tickles"] isEqual:@2]);
+    for (NSString *k in @[@"changes", @"enabled", @"ready", @"active", @"acquired", @"released"]) {
+        id old = pen1[k];
+        pen1[k] = [k isEqual:@"changes"] ? @5 : @YES;
+        assert(!penInterval(pen0, pen1));
+        pen1[k] = old;
+    }
+    pen1[@"attempts"] = @0;
+    assert(!penInterval(pen0, pen1) && !penInterval(nil,pen1));
+    assert(!penInterval(pen0, pen0)[@"last"]);
+    puts("PASS pen sleep: matched holds, missed release, toggles, old endpoints and rollback");
+    NSDictionary *stats = @{@"v":@1, @"csw":@4294967295ull, @"idle_filtered":@7, @"quantum_up":@0,
+        @"initiated_rises":@3, @"lit_quiet_waits":@1, @"short_frame_tails":@6, @"cpu_dark_long":@0,
+        @"cpu_dark_short":@0, @"sparse_samples":@12, @"display_rises":@2, @"gpu_dark":@0,
+        @"burst_waits":@0, @"quiet_waits":@100, @"wifi_dark":@0, @"ssc_dark_long":@8, @"ssc_dark_retry":@0};
+    NSMutableDictionary *left = [a mutableCopy], *next = [stats mutableCopy];
+    left[@"idleStats"] = stats;
+    next[@"csw"] = @4294967298ull;
+    next[@"ssc_dark_long"] = @10;
+    b[@"idleStats"] = next;
+    NSDictionary *counts = idleInterval(left, b)[@"idleStats"];
+    assert([counts[@"csw"] isEqual:@3] && [counts[@"ssc_dark_long"] isEqual:@2] &&
+           [counts[@"display_rises"] isEqual:@0] && counts.count == 16);
+    next[@"cdc_dark_waits"] = @33;
+    assert(idleCounters(stats,next)[@"cdc_dark_waits"] == NSNull.null);
+    NSMutableDictionary *usb = [stats mutableCopy];
+    usb[@"cdc_dark_waits"] = @12;
+    assert([idleCounters(usb,next)[@"cdc_dark_waits"] isEqual:@21]);
+    usb[@"cdc_dark_waits"] = @(-1);
+    assert(idleCounters(usb,next)[@"cdc_dark_waits"] == NSNull.null);
+    for (NSString *name in stats) {
+        if ([name isEqual:@"v"]) continue;
+        assert([counts[name] unsignedLongLongValue] ==
+               [next[name] unsignedLongLongValue] - [stats[name] unsignedLongLongValue]);
+        assert(counts[name] != nil);
+    }
+    for (id invalid in @[@0, @YES, @4294967296ull, NSNull.null]) {
+        next[@"quiet_waits"] = invalid;
+        NSDictionary *partial = idleInterval(left, b);
+        assert(partial[@"idleStats"] == NSNull.null && [partial[@"gauge_loss_mah"] isEqual:@120]);
+    }
+    [b removeObjectForKey:@"idleStats"];
+    NSMutableDictionary *p = [@{@"v":@1, @"off":@0, @"edges":@6, @"awake_ms":@60000, @"dark_ms":@9000,
+        @"failures":@1, @"keep":@0, @"keep_changes":@4, @"ready":@1, @"requests":@3, @"will":@4,
+        @"cancel":@2, @"entries":@1, @"restores":@1, @"powered":@1} mutableCopy];
+    NSMutableDictionary *q = [p mutableCopy];
+    [q addEntriesFromDictionary:@{@"edges":@8, @"awake_ms":@80000, @"dark_ms":@24000,
+        @"requests":@4, @"will":@6, @"cancel":@3, @"entries":@2, @"restores":@2}];
+    NSMutableDictionary *withPanel = [a mutableCopy];
+    withPanel[@"standby"] = p;
+    b[@"standby"] = q;
+    NSDictionary *panel = idleInterval(withPanel,b)[@"standby"];
+    assert(panel[@"pogo_dark_waits"] == NSNull.null);
+    p[@"pogo_dark_waits"] = @4; q[@"pogo_dark_waits"] = @14;
+    assert([idleInterval(withPanel,b)[@"standby"][@"pogo_dark_waits"] isEqual:@10]);
+    assert([panel[@"dark_awake_seconds"] isEqual:@15] && [panel[@"lit_awake_seconds"] isEqual:@5] &&
+           [panel[@"cancel"] isEqual:@1] && [panel[@"will"] isEqual:@2] && [panel[@"entries"] isEqual:@1]);
+    NSDictionary *badPanel = @{@"v":@2, @"off":@1, @"edges":@6, @"awake_ms":@90000, @"dark_ms":@30000,
+                              @"failures":@2, @"keep":@1, @"ready":@YES, @"restores":@0, @"powered":NSNull.null};
+    for (NSString *key in badPanel) {
+        id old = q[key];
+        q[key] = badPanel[key];
+        assert(idleInterval(withPanel, b)[@"standby"] == NSNull.null);
+        q[key] = old;
+    }
+    [b removeObjectForKey:@"standby"];
+    assert([out[@"gauge_loss_mah"] isEqual:@120] && [out[@"interval_mah_per_hour"] isEqual:@60]);
+    assert([out[@"gauge_loss_points"] isEqual:@2] && [out[@"system_percent_end"] isEqual:@77]);
+    assert(out[@"sample_age_start_ms"] == NSNull.null && out[@"sample_age_end_ms"] == NSNull.null);
+    NSMutableDictionary *first = [row mutableCopy], *stamped = [a mutableCopy];
+    stamped[@"power"] = @[first];
+    first[@"Tb710fuPowerSampleContinuousMs"] = @4999995000ull;
+    first[@"Tb710fuPowerSampleAwakeMs"] = @55000;
+    assert(!idleInterval(stamped, b));
+    last[@"Tb710fuPowerSampleContinuousMs"] = @5007196000ull;
+    assert(!idleInterval(stamped, b));
+    last[@"Tb710fuPowerSampleAwakeMs"] = @76000;
+    NSDictionary *fresh = idleInterval(stamped, b);
+    assert([fresh[@"sample_age_start_ms"] isEqual:@5000] && [fresh[@"sample_age_end_ms"] isEqual:@4000]);
+    last[@"Tb710fuPowerSampleAwakeMs"] = @79000;
+    assert(!idleInterval(stamped, b)); // last gauge was published before a short sleep
+    last[@"Tb710fuPowerSampleAwakeMs"] = @76000;
+    for (id bad in @[@0, @5007200001ull, @5007000000ull, @YES, NSNull.null]) {
+        last[@"Tb710fuPowerSampleContinuousMs"] = bad;
+        assert(!idleInterval(stamped, b));
+    }
+    [last removeObjectForKey:@"Tb710fuPowerSampleContinuousMs"];
+    [last removeObjectForKey:@"Tb710fuPowerSampleAwakeMs"];
+    for (NSString *k in @[@"ExternalConnected", @"AppleRawExternalConnected", @"IsCharging"]) {
+        last[k] = @YES;
+        assert(!idleInterval(a, b));
+        last[k] = @NO;
+    }
+    last[@"batteryNetMw"] = @1150; assert(!idleInterval(a, b));
+    last[@"batteryNetMw"] = @(-250);
+    last[@"powerRole"] = @"source"; assert(!idleInterval(a, b));
+    last[@"powerRole"] = @"disconnected";
+    last[@"Tb710fuNotifyUsbCount"] = @4; assert(!idleInterval(a, b));
+    last[@"Tb710fuNotifyUsbCount"] = @3;
+    last[@"Tb710fuUsbInputStatus"] = @6; assert(!idleInterval(a, b));
+    last[@"Tb710fuUsbInputStatus"] = @0; // UCSI proves a disconnect
+    last[@"gauge"] = @{@"StateOfCharge":@0};
+    last[@"AppleRawCurrentCapacity"] = @3800;
+    out = idleInterval(a, b);
+    assert(out[@"gauge_loss_mah"] == NSNull.null && [out[@"gauge_loss_points"] isEqual:@80]);
+    last[@"gauge"] = row[@"gauge"];
+    assert(idleInterval(a, b)[@"interval_mah_per_hour"] == NSNull.null);
+    for (NSString *key in @[@"boot", @"kernel", @"powerMode", @"boardEvidence", @"clocks", @"power"]) {
+        NSMutableDictionary *bad = [b mutableCopy];
+        bad[key] = NSNull.null;
+        assert(!idleInterval(a, bad));
+    }
+    b[@"clocks"] = @{@"continuousMs":@5007200000ull, @"awakeMs":@7260000};
+    assert([idleInterval(a, b)[@"reported_sleep_seconds"] isEqual:@0]);
+    b[@"timestamp"] = @"2026-01-01T03:00:00.000Z";
+    assert(!idleInterval(a, b));
+    puts("PASS same-boot battery intervals, awake time, USB changes, stale readings and clock drift");
+}
+
 static void selfTest(void) {
+    idleTest();
     NSDictionary *a = @{@"schema":@1, @"boardEvidence":@YES, @"boot":NSUUID.UUID.UUIDString,
         @"kernel":NSUUID.UUID.UUIDString, @"timestamp":@"2026-01-01T00:00:00Z",
         @"touch":@{@"frames":@4, @"contacts":@1, @"cancelled":@UINT32_MAX},
@@ -251,8 +589,13 @@ int main(int argc, const char *argv[]) {
             out = delta(readJSON([NSString stringWithUTF8String:argv[2]]),
                         readJSON([NSString stringWithUTF8String:argv[3]]));
             if (!out) fprintf(stderr, "Expected two ordered captures of the same TB710FU boot and kernel.\n");
+        } else if (argc == 4 && !strcmp(argv[1], "--idle")) {
+            out = idleInterval(readJSON([NSString stringWithUTF8String:argv[2]]),
+                               readJSON([NSString stringWithUTF8String:argv[3]]));
+            if (!out) fprintf(stderr, "Need two fresh --power samples from one battery-only boot. "
+                "Check clocks, power mode, USB events and gauge fields.\n");
         } else {
-            fprintf(stderr, "Usage: tb710fu-compare --bench | --delta BEFORE AFTER | --self-test\n");
+            fprintf(stderr, "Usage: tb710fu-compare --bench | --delta BEFORE AFTER | --idle BEFORE AFTER | --self-test\n");
             return 2;
         }
         if (!out) return 1;

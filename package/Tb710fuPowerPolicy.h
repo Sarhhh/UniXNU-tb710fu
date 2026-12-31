@@ -16,11 +16,11 @@ struct Policy {
 };
 
 constexpr Policy policies[] = {
-    {{1459200, 1920000, 2169600, 1920000}, 1344000, 6, 300, 16, 16},
-    {{ 998400, 1344000, 1555200, 1344000},  960000, 4, 120, 40, 16},
+    {{ 960000, 1344000, 1497600, 1344000},  960000, 3, 200, 32, 24},
+    {{ 729600,  960000, 1075200,  960000},  729600, 2, 100, 64, 32},
     {{1459200, 2112000, 2419200, 2112000}, 1536000, 6, 400, 24, 24},
 };
-constexpr unsigned saverCapKHz[] = {1689600, 2112000, 2419200, 2112000};
+constexpr unsigned saverCapKHz[] = {1344000, 1497600, 1708800, 1497600};
 
 constexpr bool valid(int mode) { return mode >= Balanced && mode <= Performance; }
 
@@ -101,7 +101,7 @@ constexpr unsigned cpuDownHold(int mode, bool screenOff, bool fastPoll, bool d1I
     if (screenOff) return 1u;
     if (d1Idle) return 2u;
     if (!fastPoll) return 3u;
-    return mode == Performance ? 12u : 7u;
+    return mode == Performance ? 12u : 4u;
 }
 
 // GPU DCVS publishes the sample separately from the last known temperature.
@@ -158,8 +158,8 @@ constexpr GpuTiming gpuTiming(int mode, bool screenOn, bool extended, bool cooli
     if (mode == Performance && screenOn && extended && !cooling) {
         return {1u, 500 * ms, 250 * ms, 350 * ms, 350 * ms, 450 * ms, 250 * ms, 450 * ms};
     }
-    return {1u, (mode == Saver ? 100 : 200) * ms, 180 * ms, (mode == Saver ? 100 : 220) * ms,
-            150 * ms, 400 * ms, 120 * ms, 180 * ms};
+    return {1u, (mode == Saver ? 80 : 150) * ms, 100 * ms, (mode == Saver ? 80 : 120) * ms,
+            80 * ms, 300 * ms, 80 * ms, 100 * ms};
 }
 
 // Only the leading edge of a confirmed interaction can start a warm-up.

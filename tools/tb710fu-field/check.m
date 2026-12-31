@@ -4,6 +4,7 @@
 #import <IOKit/IOKitLib.h>
 #import <IOKit/ps/IOPowerSources.h>
 #import <IOKit/ps/IOPSKeys.h>
+#include <mach/mach_time.h>
 #include <sys/sysctl.h>
 #include <assert.h>
 #include <limits.h>
@@ -161,6 +162,18 @@ static void describePort(NSMutableDictionary *row) {
     row[@"requestDeltaMv"] = p.inputMv && p.requestValid ? @(abs(p.requestedMv - p.inputMv)) : NSNull.null;
 }
 
+// Only the nested dictionary is rebuilt from scratch every battery cycle.
+// The top-level percentage and AppleRaw keys may retain a previous GET.
+static NSDictionary *gaugeValues(id data) {
+    if (![data isKindOfClass:NSDictionary.class]) return nil;
+    NSMutableDictionary *gauge = [NSMutableDictionary dictionary];
+    for (NSString *key in @[@"RemainingCapacity", @"FullChargeCapacity", @"StateOfCharge"]) {
+        NSNumber *n = field(key, data[key]);
+        if (n) gauge[key] = n;
+    }
+    return gauge.count ? gauge : nil;
+}
+
 static NSArray *services(const char *cls, NSArray<NSString *> *keys) {
     io_iterator_t iterator = IO_OBJECT_NULL;
     CFMutableDictionaryRef match = IOServiceMatching(cls);
@@ -181,6 +194,8 @@ static NSArray *services(const char *cls, NSArray<NSString *> *keys) {
                 return nil;
             }
             battery = CFBridgingRelease(all);
+            NSDictionary *gauge = gaugeValues(battery[@"BatteryData"]);
+            if (gauge) row[@"gauge"] = gauge;
         }
         for (NSString *key in keys) {
             id n = field(key, battery ? battery[key] : prop(obj, key));
@@ -321,6 +336,7 @@ static NSNumber *systemBatteryPercent(void) {
 static NSArray *powerRows(void) {
     NSArray *rows = services("Tb710fuBattery", @[
         @"Tb710fuPowerCycle", @"Tb710fuPowerCycleIntervalMs", @"Tb710fuNotifyAttempts",
+        @"Tb710fuPowerSampleContinuousMs", @"Tb710fuPowerSampleAwakeMs",
         @"Tb710fuNotifySendResult", @"Tb710fuNotifyReplyType", @"Tb710fuNotifyCount",
         @"Tb710fuNotifyUsbCount", @"Tb710fuNotifyLastCode", @"Tb710fuNotifyIntervalMs",
         @"Tb710fuUcsiStatusReads", @"Tb710fuUcsiPdoSupported",
@@ -341,6 +357,29 @@ static NSArray *powerRows(void) {
     NSMutableDictionary *row = [rows[0] mutableCopy];
     row[@"systemPercent"] = value(systemBatteryPercent());
     return @[row];
+}
+
+static NSDictionary *standby(void) {
+    return numeric(sysString("kern.tb710fu_standby_status"),
+                   @"v off edges awake_ms dark_ms failures keep keep_changes ready setup_err "
+                   @"requests will cancel entries restores powered phase reason pogo_dark_waits");
+}
+
+static NSDictionary *penSleep(void) {
+    return numeric(sysString("kern.tb710fu_pen_sleep_status"),
+                   @"v enabled ready pending active starts attempts missing rejected busy acquired "
+                   @"released expired tickles last latency_us changes pen");
+}
+
+static NSDictionary *parseIdleStats(NSString *s) {
+    return numeric(s,
+                   @"v csw idle_filtered quantum_up initiated_rises lit_quiet_waits short_frame_tails "
+                   @"cpu_dark_long cpu_dark_short sparse_samples display_rises gpu_dark burst_waits "
+                   @"quiet_waits wifi_dark ssc_dark_long ssc_dark_retry cdc_dark_waits");
+}
+
+static NSDictionary *idleStats(void) {
+    return parseIdleStats(sysString("kern.tb710fu_idle_stats"));
 }
 
 static NSDictionary *snapshot(void) {
@@ -369,6 +408,7 @@ static NSDictionary *snapshot(void) {
                        @"power enabled sync ch6 peers announced pending drops tx_psf rx_psf tx_mif rx_mif tx_data rx_data rx_dropped "
                        @"tx_direct tx_linearized tx_refused tx_down ctrl_ok starts rx_delivered rx_refused actions action_drops")),
         @"hid":h, @"power":value(power), @"otg":value(otg),
+        @"standby":value(standby()), @"idleStats":value(idleStats()), @"penSleep":value(penSleep()),
         @"panel":value(numeric(sysString("hw.tb710fu_panel_status"),
                        @"mode flags sw sh dw dh direct ubwc linear rotated partial scaled cpu8 cpu16 gpu8 gpu16 handoffs format_refused mapfail retired missed8 fit inset_requests inset_x inset_y")),
         @"torchMa":value(sysInt("kern.tb710fu_torch")),
@@ -481,7 +521,31 @@ static void selfTest(void) {
     cell[@kIOPSCurrentCapacityKey] = @47;
     cell[@kIOPSTypeKey] = @"UPS";
     assert(!batteryPercent(cell));
+    NSDictionary *idle = parseIdleStats(@"v=1 csw=4294967297 idle_filtered=12 quantum_up=13 initiated_rises=14 "
+        "lit_quiet_waits=4294967295 short_frame_tails=1 cpu_dark_long=2 cpu_dark_short=11 "
+        "sparse_samples=3 display_rises=4 gpu_dark=5 burst_waits=6 quiet_waits=7 "
+        "wifi_dark=8 ssc_dark_long=9 ssc_dark_retry=10 extra=99");
+    assert(idle.count == 17 && [idle[@"csw"] isEqual:@4294967297ull] &&
+           [idle[@"quiet_waits"] isEqual:@7] && [idle[@"lit_quiet_waits"] isEqual:@4294967295ull] &&
+           [idle[@"ssc_dark_retry"] isEqual:@10] && !idle[@"extra"] && !parseIdleStats(nil));
+    puts("PASS unplugged counters: version plus 16 independent fields");
+    assert([parseIdleStats(@"v=1 cdc_dark_waits=4294967295")[@"cdc_dark_waits"] isEqual:@4294967295ull]);
     puts("PASS power readings, notification stages, panel, pen and camera counters");
+}
+
+static NSDictionary *powerClocks(void) {
+    mach_timebase_info_data_t info;
+    if (mach_timebase_info(&info) != KERN_SUCCESS || !info.denom || !info.numer) return nil;
+    const double ms = (double)info.numer / info.denom / 1000000.0;
+    for (unsigned i = 0; i < 3; ++i) {
+        const uint64_t start = mach_absolute_time();
+        const uint64_t continuous = mach_continuous_time();
+        const uint64_t end = mach_absolute_time();
+        if (end < start || (end - start) * ms > 1.0) continue;
+        return @{@"continuousMs":@((uint64_t)(continuous * ms)),
+                 @"awakeMs":@((uint64_t)((start + (end - start) / 2) * ms))};
+    }
+    return nil;
 }
 
 static int powerLog(unsigned seconds) {
@@ -496,9 +560,12 @@ static int powerLog(unsigned seconds) {
             NSArray *rows = powerRows();
             NSTimeInterval elapsed = NSProcessInfo.processInfo.systemUptime - start;
             if (![last isEqual:rows] || !rows) {
+                NSDictionary *panel = standby();
                 NSDictionary *frame = @{@"schema":@1, @"boardEvidence":rows.count ? @YES : @NO,
                     @"timestamp":[clock stringFromDate:NSDate.date], @"elapsedMs":@((int64_t)(elapsed * 1000)),
-                    @"kernel":value(kernel), @"boot":value(boot), @"power":value(rows)};
+                    @"clocks":value(powerClocks()), @"powerMode":value(sysInt("kern.tb710fu_power_mode")),
+                    @"kernel":value(kernel), @"boot":value(boot), @"power":value(rows),
+                    @"standby":value(panel), @"idleStats":value(idleStats()), @"penSleep":value(penSleep())};
                 NSData *json = [NSJSONSerialization dataWithJSONObject:frame options:NSJSONWritingSortedKeys error:NULL];
                 if (!json || fwrite(json.bytes, 1, json.length, stdout) != json.length ||
                     putchar('\n') == EOF || fflush(stdout)) return 1;
@@ -518,7 +585,16 @@ static int usage(void) {
 
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
-        if (argc == 2 && !strcmp(argv[1], "--self-test")) { selfTest(); return 0; }
+        if (argc == 2 && !strcmp(argv[1], "--self-test")) {
+            selfTest();
+            NSDictionary *sample = gaugeValues(@{@"RemainingCapacity":@0, @"StateOfCharge":@0,
+                                                 @"AppleRawMaxCapacity":@100, @"FullChargeCapacity":@"stale"});
+            assert(sample.count == 2 && [sample[@"RemainingCapacity"] isEqual:@0]);
+            assert(!gaugeValues(NSNull.null) && !gaugeValues(@{@"Other":@4}));
+            assert(powerClocks().count == 2);
+            puts("PASS same-cycle gauge fields and Mach clock pair");
+            return 0;
+        }
         if (argc == 2 && !strcmp(argv[1], "--power")) return powerLog(0);
         if (argc == 3 && !strcmp(argv[1], "--power-watch")) {
             size_t n = strlen(argv[2]);

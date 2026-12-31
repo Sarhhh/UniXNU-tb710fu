@@ -40,6 +40,85 @@ private final class PenSessionFixture: TBPenDriver {
 
 @main
 struct ControlWindowHost {
+    @MainActor private static func checkSecureWatch() {
+        let watch = OPDSecureInputWatch()
+        var calls = 0
+        @MainActor func apply(_ locked: Bool, deferred: Bool = false, started: Bool = true) {
+            watch.reconcile(started: started, locked: locked, deferredUnlock: deferred) { calls += 1 }
+        }
+        apply(false)
+        let first = watch.timer!
+        first.fire()
+        apply(false)
+        precondition(watch.timer === first && calls == 1)
+        apply(true)
+        apply(true)
+        precondition(!first.isValid && watch.timer == nil)
+        apply(true, deferred: true)
+        let retry = watch.timer!
+        retry.fire()
+        precondition(calls == 2)
+        apply(true) // A late lock supersedes the early unlock.
+        precondition(!retry.isValid && watch.timer == nil)
+        apply(true, deferred: true)
+        let confirmed = watch.timer!
+        apply(false)
+        precondition(watch.timer === confirmed && confirmed.isValid)
+        apply(false, started: false)
+        apply(true, deferred: true, started: false)
+        precondition(!confirmed.isValid && watch.timer == nil)
+        print("PASS secure watch: lock, deferred unlock, duplicate edges and stop")
+    }
+
+    @MainActor private static func checkAudio(_ telemetry: OPDTelemetryStore,
+                                              _ controller: OPDMainWindowController,
+                                              _ window: NSWindow) {
+        var reads = 0, entries = 0
+        let polling = TBOutputRefresh(onForeground: { entries += 1 }) { reads += 1 }
+        telemetry.audioOutput.polling = polling // Count requests without calling CoreAudio.
+        @MainActor func checkRead(_ expected: Int) {
+            let end = Date().addingTimeInterval(0.8)
+            while reads < expected && Date() < end {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+            }
+            precondition(reads == expected && entries == expected, "missing or duplicate foreground refresh")
+        }
+        let key = Notification(name: NSWindow.didBecomeKeyNotification, object: window)
+        controller.windowDidBecomeKey(key)
+        polling.appActive = true
+        telemetry.setMainWindowSection(.audio)
+        telemetry.setMainWindowCovered(false)
+        precondition(polling.task == nil) // Retained but hidden.
+        telemetry.setMainWindowVisible(true)
+        let active = polling.task!
+        telemetry.reconcilePolling()
+        checkRead(1)
+        precondition(!active.isCancelled)
+        telemetry.setMainWindowCovered(true)
+        precondition(active.isCancelled && polling.task == nil)
+        telemetry.setDesktopPaused("lock", true)
+        telemetry.setMainWindowCovered(false)
+        polling.systemSleeping = true
+        telemetry.setDesktopPaused("lock", false)
+        precondition(polling.task == nil)
+        polling.systemSleeping = false
+        checkRead(2)
+        controller.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification, object: window))
+        precondition(polling.task == nil)
+        polling.appActive = false
+        controller.windowDidBecomeKey(key)
+        precondition(polling.task == nil)
+        polling.appActive = true
+        let queued = polling.task!
+        telemetry.setMainWindowSection(.touch) // Same telemetry mode, no audio page.
+        precondition(queued.isCancelled && polling.task == nil)
+        telemetry.setMainWindowSection(.audio)
+        checkRead(3)
+        telemetry.setMainWindowVisible(false)
+        precondition(polling.task == nil)
+        print("PASS audio page: foreground refresh, cover, lock, sleep, focus, page change and close")
+    }
+
     @MainActor private static func checkPen() {
         let io = PenSessionFixture()
         let model = TBPenAssistModel(driver: io, defaults: nil)
@@ -82,12 +161,35 @@ struct ControlWindowHost {
         io.trusted = true
         model.refresh()
         precondition(!io.running && io.starts == 3)
+
+        model.follow(pen: true, paused: false)
+        precondition(io.running && io.starts == 4)
+        io.stop() // Driver saw WillSleep first. Its completion scheduled retry.
+        model.systemSleepChanged(true)
+        model.systemSleepChanged(true)
+        io.changed?()
+        model.follow(pen: true, paused: false) // A late activation cannot undo sleep.
+        model.refresh()
+        precondition(!io.running && io.starts == 4)
+        model.follow(pen: true, paused: true)
+        model.systemSleepChanged(false) // System awake, display still dark.
+        precondition(!io.running && io.starts == 4)
+        model.follow(pen: true, paused: false)
+        model.systemSleepChanged(false)
+        precondition(io.running && io.starts == 5 && io.clicks && io.strict)
+        model.systemSleepChanged(true) // Power observer arrived before the driver.
+        precondition(!io.running)
+        model.follow(pen: false, paused: false)
+        model.systemSleepChanged(false)
+        precondition(!io.running && io.starts == 5)
+        print("PASS pen sleep: independent desktop and system pauses, late retry, wake and disabled pen")
         print("PASS OPD pen: signed-in switch, authorization, companion exclusion, pause, recovery and live options")
     }
 
     @MainActor static func main() {
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
+        checkSecureWatch()
         checkPen()
         let store = TouchControlStore()
         let keyboard = OPDKeyboardController(bridge: store.bridge)
@@ -129,6 +231,7 @@ struct ControlWindowHost {
             }
         }
         precondition(!window.isVisible)
+        precondition(telemetry.audioOutput.polling.task == nil)
         precondition(!assist.session.running, "browsing settings must not attach to input")
         store.onLockScreen = { preconditionFailure("layout invoked a lock action") }
         let sample = OPDCoreTelemetrySample()
@@ -142,6 +245,7 @@ struct ControlWindowHost {
         precondition(size.width == 348 && row.width <= size.width - 16 && row.height == 28,
                      "menu row \(row) overflows panel \(size)")
 
+        checkAudio(telemetry, controller, window)
         // A covered window may retain the independent menu bar / torch timer.
         // Resuming one reason must never override another pause.
         telemetry.setMainWindowSection(.power)

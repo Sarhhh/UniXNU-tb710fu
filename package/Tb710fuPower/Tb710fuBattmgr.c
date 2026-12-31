@@ -165,40 +165,22 @@ uint32_t tb710fu_battmgr_next(Tb710fuBattmgr *b, uint8_t out[TB710FU_BATTMGR_REQ
     return TB710FU_BATTMGR_REQUEST_BYTES;
 }
 
-/* Automatic budgeting applies to PC USB ports (SDP=1, CDP=3, Type-C/FLOAT=5)
- * during an active USB session, bounded by the firmware's own USB_CURR_MAX.
- * Dedicated PD/PPS/DCP chargers stay under firmware control. */
+/* Leave USB input current limits completely under ADSP firmware control by
+ * default (matching pre-PR#57 behavior). Explicit usb-sdp-ma retains manual
+ * override for SDP (port=1) and CDP (port=3). */
 static uint32_t wanted_limit(const Tb710fuBattmgr *b, int port)
 {
-    if (b->sdp_limit_ua) {
-        if (port == 1) return b->sdp_limit_ua;
-        if (port == 3) return 1500000u;
-        if (port == 5) {
-            const uint32_t want = b->sdp_limit_ua > 1500000u ? b->sdp_limit_ua : 1500000u;
-            if ((b->valid & (1u << BmUsbMax)) && b->value[BmUsbMax] > 0 && b->value[BmUsbMax] != INT32_MAX) {
-                const uint32_t maximum = (uint32_t)b->value[BmUsbMax];
-                return maximum < want ? maximum : want;
-            }
-            return want;
-        }
-        return 0u;
-    }
-    const uint32_t fields = (1u << BmUsbMax) | (1u << BmUsbLimit);
-    if ((port != 1 && port != 3 && port != 5) ||
-        !b->usb_session || b->sample_session != b->usb_session ||
-        b->refresh_wanted || (b->valid & fields) != fields ||
-        b->value[BmUsbMax] <= 0 || b->value[BmUsbMax] == INT32_MAX ||
-        b->value[BmUsbLimit] <= 0) return 0;
-    const uint32_t maximum = (uint32_t)b->value[BmUsbMax];
-    const uint32_t budget = (port == 5) ? 2000000u : 1500000u;
-    return maximum < budget ? maximum : budget;
+    if (!b->sdp_limit_ua) return 0u;
+    if (port == 1) return b->sdp_limit_ua;
+    if (port == 3) return 1500000u;
+    return 0u;
 }
 
 /* After a cycle: a set is due when the port wants a higher limit than the firmware reports, at most three tries
  * per port type. */
 static void check_limit(Tb710fuBattmgr *b)
 {
-    if ((!b->sdp_limit_ua && !b->usb_session) || b->refresh_wanted ||
+    if (!b->sdp_limit_ua || b->refresh_wanted ||
         b->usb_changed || b->usb_source || b->usb_detached) return;
     const int port = (b->valid & (1u << BmUsbOnline)) && b->value[BmUsbOnline] > 0 &&
         b->value[BmUsbOnline] != INT32_MAX && (b->valid & (1u << BmUsbAdapter)) ? b->value[BmUsbAdapter] : 0;

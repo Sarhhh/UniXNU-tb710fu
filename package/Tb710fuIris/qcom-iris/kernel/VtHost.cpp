@@ -690,6 +690,27 @@ bool parameterSets(Session *s, const ImageDescription &d) {
         }
         return true;
     }
+    if (d.codec == cc("vp09")) {
+        s->nalLength = 0;
+        if (find(d.extensions, d.extensionsSize, cc("vpcC"), ext) && ext.size >= 8) {
+            const uint8_t profile = ext.body[4];
+            const uint8_t bitDepth = ext.body[6] >> 4;
+            s->tenBit = bitDepth == 10 || profile == 2;
+        }
+        return true;
+    }
+    if (d.codec == cc("av01")) {
+        s->nalLength = 0;
+        if (find(d.extensions, d.extensionsSize, cc("av1C"), ext) && ext.size >= 4) {
+            s->tenBit = (ext.body[2] & 0x40) != 0;
+            const uint32_t obuBytes = ext.size - 4;
+            if (obuBytes && obuBytes <= sizeof s->parameterSets) {
+                memcpy(s->parameterSets, ext.body + 4, obuBytes);
+                s->parameterSetsSize = obuBytes;
+            }
+        }
+        return true;
+    }
     return false;
 }
 
@@ -1564,6 +1585,55 @@ void teardown(Session *s);
 enum : uint32_t { IocEncoderCmd = 77, EncCmdStart = 0, EncCmdStop = 1, BufFlagKeyframe = 0x8 };
 
 bool hevcSession(const Session *s) { return s->codec == cc("hvc1") || s->codec == cc("hev1"); }
+bool vp9Session(const Session *s) { return s->codec == cc("vp09"); }
+bool av1Session(const Session *s) { return s->codec == cc("av01"); }
+bool rawSampleSession(const Session *s) { return vp9Session(s) || av1Session(s); }
+
+bool vp9IsSync(const uint8_t *p, uint32_t n) {
+    if (!p || !n || (p[0] >> 6) != 2) return false;
+    const unsigned profile = ((p[0] >> 5) & 1u) | (((p[0] >> 4) & 1u) << 1);
+    const unsigned showExisting = profile == 3 ? ((p[0] >> 2) & 1u) : ((p[0] >> 3) & 1u);
+    const unsigned frameType = profile == 3 ? ((p[0] >> 1) & 1u) : ((p[0] >> 2) & 1u);
+    return !showExisting && frameType == 0;
+}
+
+void av1Inspect(const uint8_t *p, uint32_t n, bool &hasSeqHdr, bool &isSync) {
+    hasSeqHdr = false;
+    isSync = false;
+    uint32_t at = 0;
+    while (at < n) {
+        const uint8_t hdr = p[at++];
+        if (hdr & 0x80) break;   // obu_forbidden_bit must be 0
+        const unsigned type = (hdr >> 3) & 0xfu;
+        const bool hasExt = (hdr & 0x04) != 0;
+        const bool hasSize = (hdr & 0x02) != 0;
+        if (hasExt) {
+            if (at >= n) break;
+            ++at;
+        }
+        uint64_t payloadSize = n - at;
+        if (hasSize) {
+            payloadSize = 0;
+            bool done = false;
+            for (unsigned i = 0; i < 8 && at < n; ++i) {
+                const uint8_t b = p[at++];
+                payloadSize |= uint64_t(b & 0x7f) << (7 * i);
+                if (!(b & 0x80)) { done = true; break; }
+            }
+            if (!done || payloadSize > n - at) break;
+        }
+        if (type == 1) {   // OBU_SEQUENCE_HEADER
+            hasSeqHdr = true;
+            isSync = true;
+        } else if ((type == 3 || type == 6) && payloadSize >= 1) {   // OBU_FRAME_HEADER / OBU_FRAME
+            const uint8_t b0 = p[at];
+            const bool showExisting = (b0 & 0x80) != 0;
+            const unsigned frameType = (b0 >> 5) & 3u;
+            if (!showExisting && frameType == 0) isSync = true;
+        }
+        at += uint32_t(payloadSize);
+    }
+}
 
 // Efds: the guest makes the stream's format description (and answers with it, which this host does not need).
 bool describeToGuest(Session *s, const uint8_t *record, uint32_t recordSize) {
@@ -2114,25 +2184,51 @@ bool hevcOffered() {
     return offered != 0;
 }
 
+bool vp9Offered() {
+    static int offered = -1;
+    if (offered < 0) {
+        int value = 1;
+        PE_parse_boot_argn("vt-vp9", &value, sizeof value);
+        offered = value != 0;
+    }
+    return offered != 0;
+}
+
+bool av1Offered() {
+    static int offered = -1;
+    if (offered < 0) {
+        int value = 1;
+        PE_parse_boot_argn("vt-av1", &value, sizeof value);
+        offered = value != 0;
+    }
+    return offered != 0;
+}
+
 void decoderList(Client *c, const Header &h) {
     Plist *p = new Plist();
     uint8_t *buffer = static_cast<uint8_t *>(IOMallocZero(4096));
     if (p && buffer) {
-        // H.264 and HEVC: what the iris media decoder takes (ENUM_FMT) and VideoToolbox can describe for it.
-        static const char *const codecs[2][3] = {
+        // H.264, HEVC, VP9, and AV1: every hardware decoder Iris33 offers.
+        static const char *const codecs[4][3] = {
             {"avc1", "com.unixnu.videodecoder.iris.avc", "UniXNU Video Decoder - AVC (iris)"},
             {"hvc1", "com.unixnu.videodecoder.iris.hevc", "UniXNU Video Decoder - HEVC (iris)"},
+            {"vp09", "com.unixnu.videodecoder.iris.vp9", "UniXNU Video Decoder - VP9 (iris)"},
+            {"av01", "com.unixnu.videodecoder.iris.av1", "UniXNU Video Decoder - AV1 (iris)"},
         };
-        int entries[2];
-        for (int i = 0; i < 2; ++i) {
-            const int type = p->string(codecs[i][0]);
-            const int keys[5] = {p->string("VTCodecType"), p->string("CMClassImplementationName"), p->string("IsPreferredInternalPlugin"),
-                                 p->string("VTRating"), p->string("CMClassImplementationID")};
-            const int values[5] = {p->array(&type, 1), p->string(codecs[i][2]), p->boolean(false), p->integer(400), p->string(codecs[i][1])};
-            entries[i] = p->dict(keys, values, 5);
+        const bool enabled[4] = {true, hevcOffered(), vp9Offered(), av1Offered()};
+        int entries[4];
+        unsigned count = 0;
+        if (decoderDevice() != ~0u) {
+            for (int i = 0; i < 4; ++i) {
+                if (!enabled[i]) continue;
+                const int type = p->string(codecs[i][0]);
+                const int keys[5] = {p->string("VTCodecType"), p->string("CMClassImplementationName"), p->string("IsPreferredInternalPlugin"),
+                                     p->string("VTRating"), p->string("CMClassImplementationID")};
+                const int values[5] = {p->array(&type, 1), p->string(codecs[i][2]), p->boolean(false), p->integer(400), p->string(codecs[i][1])};
+                entries[count++] = p->dict(keys, values, 5);
+            }
         }
-        // vt-hevc=0 leaves HEVC unlisted, and with it to VideoToolbox's own decoder.
-        const int list = p->array(entries, decoderDevice() == ~0u ? 0 : hevcOffered() ? 2 : 1);
+        const int list = p->array(entries, count);
         Writer w(buffer, 4096);
         w.header(h.type, FlagReply, h.uuid, h.request);
         w.plist(cc(",dec"), *p, list);
@@ -2255,6 +2351,29 @@ bool decodableFormat(const ImageDescription &d) {
         const uint8_t chroma = record.body[16] & 3, lumaDepth = (record.body[17] & 7) + 8, chromaDepth = (record.body[18] & 7) + 8;
         return chroma == 1 && lumaDepth <= 10 && chromaDepth <= 10;
     }
+    if (d.codec == cc("vp09")) {
+        if (find(d.extensions, d.extensionsSize, cc("vpcC"), record)) {
+            if (record.size < 8) return false;
+            const uint8_t version = record.body[0];
+            if (version > 1 || (version == 1 && record.size < 12)) return false;
+            const uint8_t profile = record.body[4];
+            const uint8_t bitDepth = record.body[6] >> 4;
+            return (profile == 0 || profile == 2) && (bitDepth == 0 || bitDepth == 8 || bitDepth == 10);
+        }
+        return true;
+    }
+    if (d.codec == cc("av01")) {
+        if (find(d.extensions, d.extensionsSize, cc("av1C"), record)) {
+            if (record.size < 4 || (record.body[0] & 0x80) == 0 || (record.body[0] & 0x7f) != 1) return false;
+            const uint8_t seqProfile = record.body[1] >> 5;
+            const bool twelveBit = (record.body[2] & 0x20) != 0;
+            const bool monochrome = (record.body[2] & 0x10) != 0;
+            const bool subX = (record.body[2] & 0x08) != 0;
+            const bool subY = (record.body[2] & 0x04) != 0;
+            return seqProfile == 0 && !twelveBit && !monochrome && subX && subY;
+        }
+        return true;
+    }
     return false;
 }
 
@@ -2280,7 +2399,9 @@ void clearReplay(Session *s) {
 void replayInputs(Session *s) {
     for (unsigned i = 0; i < s->replayCount; ++i) {
         const Session::Saved &saved = s->replay[i];
-        const uint32_t prefix = s->parametersSent ? 0 : s->parameterSetsSize;
+        bool hasSeqHdr = false, dummySync = false;
+        if (av1Session(s) && !s->parametersSent && s->parameterSetsSize) av1Inspect(saved.bytes, saved.size, hasSeqHdr, dummySync);
+        const uint32_t prefix = (s->parametersSent || (av1Session(s) && hasSeqHdr)) ? 0 : s->parameterSetsSize;
         uint8_t *bytes = static_cast<uint8_t *>(IOMalloc(prefix + saved.size));
         if (!bytes) return;
         memcpy(bytes, s->parameterSets, prefix);
@@ -2416,8 +2537,14 @@ int startSession(Session *s, const uint8_t *m, uint32_t n, bool fresh) {
     Param fds;
     ImageDescription d;
     if (!param(m, n, cc(",fds"), fds) || !imageDescription(fds.value, fds.size, d)) return -12902;
-    if (d.codec != cc("avc1") && d.codec != cc("hvc1") && d.codec != cc("hev1")) return -12906;
-    if (d.codec != cc("avc1") && !hevcOffered()) return -12906;   // not listed: VideoToolbox decodes it itself
+    const bool isAvc = d.codec == cc("avc1");
+    const bool isHevc = d.codec == cc("hvc1") || d.codec == cc("hev1");
+    const bool isVp9 = d.codec == cc("vp09");
+    const bool isAv1 = d.codec == cc("av01");
+    if (!isAvc && !isHevc && !isVp9 && !isAv1) return -12906;
+    if (isHevc && !hevcOffered()) return -12906;   // not listed: VideoToolbox decodes it itself
+    if (isVp9 && !vp9Offered()) return -12906;
+    if (isAv1 && !av1Offered()) return -12906;
     if (!decodableFormat(d)) return -12910;   // kVTVideoDecoderUnsupportedDataFormatErr
     // Large bitstream queues can exhaust the shared IOVA pool during login.
     if (uint64_t(d.width) * d.height > 4096ull * 2176) return -12910;
@@ -2439,8 +2566,9 @@ int startSession(Session *s, const uint8_t *m, uint32_t n, bool fresh) {
     auto refuse = [s](int error) { closeDevice(s); return error; };
     if (!registerSession(s)) return refuse(-12904);
     s->fast = true;
-    if (!decodableSize(s, d.codec == cc("avc1") ? cc("462H") : cc("CVEH"))) { teardown(s); return -12910; }
-    r = prepareDecoderOutput(s, d.codec == cc("avc1") ? cc("462H") : cc("CVEH"));
+    const uint32_t v4l2Fmt = isAvc ? cc("462H") : isHevc ? cc("CVEH") : isVp9 ? cc("09PV") : cc("10VA");
+    if (!decodableSize(s, v4l2Fmt)) { teardown(s); return -12910; }
+    r = prepareDecoderOutput(s, v4l2Fmt);
     if (r) return refuse(r);
     uint32_t type = TypeOutputMplane;
     r = ioctl(s, IocStreamon, &type, 4, 0);
@@ -2517,9 +2645,23 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
     Atom sbuf, sdat;
     if (!param(m, n, cc(",sbf"), sbf) || !find(sbf.value, sbf.size, cc("sbuf"), sbuf) || !find(sbuf.body, sbuf.size, cc("sdat"), sdat))
         return -12902;
-    iris::AccessUnit plan(hevcSession(s));
-    if (!plan.appendSample(sdat.body, sdat.size, s->nalLength)) return -12909;
-    const bool sync = plan.isSync();
+    const bool raw = rawSampleSession(s);
+    bool sync = false;
+    bool av1HasSeqHdr = false;
+    uint32_t sampleBytes = 0;
+    uint8_t tid = 0;
+    if (raw) {
+        if (!sdat.size) return -12909;
+        sampleBytes = sdat.size;
+        if (vp9Session(s)) sync = vp9IsSync(sdat.body, sdat.size);
+        else av1Inspect(sdat.body, sdat.size, av1HasSeqHdr, sync);
+    } else {
+        iris::AccessUnit plan(hevcSession(s));
+        if (!plan.appendSample(sdat.body, sdat.size, s->nalLength)) return -12909;
+        sync = plan.isSync();
+        sampleBytes = plan.size();
+        tid = plan.temporalId();
+    }
     // Its device session let go, or behind: nothing till a sync sample, which (re)starts the device session as the dsta did.
     // A session let go with every frame since its last sync sample kept starts again at any frame, from those.
     if (s->resync) {
@@ -2554,21 +2696,24 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
     if (!s->outputStreaming) return -12902;
     // Resume can enqueue replay frames with parameter sets. Decide the prefix
     // only after replay, and consume it only when we actually queue a picture.
-    const uint32_t prefix = s->parametersSent ? 0 : s->parameterSetsSize;
-    if (plan.size() > UINT32_MAX - prefix) return -12909;
-    const uint32_t capacity = prefix + plan.size();
+    const uint32_t prefix = (s->parametersSent || (av1Session(s) && av1HasSeqHdr)) ? 0 : s->parameterSetsSize;
+    if (sampleBytes > UINT32_MAX - prefix) return -12909;
+    const uint32_t capacity = prefix + sampleBytes;
     uint8_t *bytes = static_cast<uint8_t *>(IOMalloc(capacity));
     if (!bytes) return -12904;
     if (prefix) memcpy(bytes, s->parameterSets, prefix);
-    iris::AccessUnit picture(hevcSession(s), bytes + prefix, plan.size());
-    if (!picture.appendSample(sdat.body, sdat.size, s->nalLength) ||
-        picture.size() != plan.size() || picture.isSync() != sync ||
-        picture.temporalId() != plan.temporalId()) {
-        IOFree(bytes, capacity);
-        return -12909;
+    if (raw) {
+        memcpy(bytes + prefix, sdat.body, sampleBytes);
+    } else {
+        iris::AccessUnit picture(hevcSession(s), bytes + prefix, sampleBytes);
+        if (!picture.appendSample(sdat.body, sdat.size, s->nalLength) ||
+            picture.size() != sampleBytes || picture.isSync() != sync ||
+            picture.temporalId() != tid) {
+            IOFree(bytes, capacity);
+            return -12909;
+        }
     }
     const uint32_t at = capacity;
-    const uint8_t tid = picture.temporalId();
     IOLockLock(s->lock);
     const int64_t ptsUs = presentationUs(sbuf);
     if (ptsUs >= 0 && s->lastInputUs != INT64_MIN) {

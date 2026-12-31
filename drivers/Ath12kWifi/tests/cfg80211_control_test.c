@@ -96,7 +96,7 @@ void cfg80211_put_bss(struct wiphy *wiphy, struct cfg80211_bss *value) {
 }
 static struct nw_scan_sync sync_state;
 static unsigned submissions[2], scan_calls, resets;
-static bool fail_next_second;
+static bool fail_next_second, fail_scan_once;
 static int mock_submit(void *context, unsigned radio) {
   assert(context == &rdev->wiphy && radio < 2);
   submissions[radio]++;
@@ -113,6 +113,7 @@ int cfg80211_scan(struct cfg80211_registered_device *device) {
   /* Match rdev_scan in the locked Linux wireless core. */
   if (!rdev->scan_req->req.n_ssids && rdev->scan_req->req.ssids) return -EINVAL;
   scan_calls++;
+  if (fail_scan_once) { fail_scan_once = false; return -EIO; }
   return 0;
 }
 static int add_key(struct wiphy *wiphy, struct net_device *dev, int link, u8 index, bool pairwise,
@@ -324,6 +325,31 @@ int main(void) {
       assert(!nw_cfg80211_set_power(1));
     }
   }
+  /* The first accepted full scan may promote a legal active channel exactly
+   * once. A rejected submission, or a caller's explicit list, is not it. */
+  nw_wifi_prefer_resume_channel(5785);
+  assert(run_scan(0) == NW_CONTROL_OK); finish_scan(dev, 5180, 5785, false);
+  assert(!resume_mhz && expanded[1].flags == IEEE80211_CHAN_NO_IR);
+  expanded[1].flags = 0;
+  nw_wifi_prefer_resume_channel(5785);
+  assert(run_scan(5180) == NW_CONTROL_OK); finish_scan(dev, 5180, 0, false);
+  fail_scan_once = true;
+  assert(run_scan(0) == NW_CONTROL_DRIVER_FAILED && !rdev->scan_req && resume_mhz == 5785);
+  assert(run_scan(0) == NW_CONTROL_OK); finish_scan(dev, 5785, 5180, false);
+  assert(run_scan(0) == NW_CONTROL_OK); finish_scan(dev, 5180, 5785, false);
+  const u32 ignored[] = { 0, 2412, 5805, 5825, 5845, 5955 };
+  for (unsigned i = 0; i < ARRAY_SIZE(ignored); ++i) {
+    nw_wifi_prefer_resume_channel(ignored[i]);
+    assert(run_scan(0) == NW_CONTROL_OK); finish_scan(dev, 5180, 5785, false);
+    assert(!resume_mhz);
+  }
+  nw_wifi_prefer_resume_channel(5785);
+  resume_started = jiffies - msecs_to_jiffies(12000);
+  assert(run_scan(0) == NW_CONTROL_OK); finish_scan(dev, 5180, 5785, false);
+  assert(!resume_mhz);
+  expanded[1].flags = IEEE80211_CHAN_NO_IR;
+  nw_wifi_prefer_resume_channel(5180);
+  puts("PASS one-shot 5 GHz wake scan, restricted channels, expiry and failed submission");
   const u32 suites[] = { WLAN_AKM_SUITE_SAE, WLAN_AKM_SUITE_OWE, WLAN_AKM_SUITE_FT_PSK, WLAN_AKM_SUITE_FT_OVER_SAE };
   const u32 types[] = { NL80211_AUTHTYPE_SAE, NL80211_AUTHTYPE_OPEN_SYSTEM, NL80211_AUTHTYPE_FT, NL80211_AUTHTYPE_FT };
   for (unsigned i = 0; i < ARRAY_SIZE(suites); i++) {
@@ -334,7 +360,7 @@ int main(void) {
     nw_control_put_u32(&request, NW_CONTROL_ATTR_AUTH_TYPE, expected_auth);
     if (expected_auth) nw_control_put(&request, expected_auth == NL80211_AUTHTYPE_FT ?
         NW_CONTROL_ATTR_IE : NW_CONTROL_ATTR_AUTH_DATA, test_payload, sizeof(test_payload));
-    assert(exchange() == NW_CONTROL_OK && auths == 4 + i && !bss_refs);
+    assert(exchange() == NW_CONTROL_OK && auths == 4 + i && !bss_refs && !resume_mhz);
     begin(NW_CONTROL_ASSOCIATE); bss_attributes();
     nw_control_put_u32(&request, NW_CONTROL_ATTR_PAIRWISE_CIPHER, WLAN_CIPHER_SUITE_CCMP);
     nw_control_put_u32(&request, NW_CONTROL_ATTR_GROUP_CIPHER, WLAN_CIPHER_SUITE_CCMP);

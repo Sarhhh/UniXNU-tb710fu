@@ -150,6 +150,18 @@ static BOOL canRotatePanel(CGDirectDisplayID panel) {
     return panel && !CGDisplayIsAsleep(panel) && !CGDisplayIsInMirrorSet(panel);
 }
 
+// A system wake can leave the internal LCD blank. Check the optional board
+// backlight snapshot on state changes and the existing 2 s poll only. Older
+// kernels and transient read failures use the normal CoreGraphics decision.
+static bool panelBacklightOff() {
+    static constexpr char dark[] = "v=1 off=1 ";
+    char status[448];
+    size_t n = sizeof(status);
+    return !sysctlbyname("kern.tb710fu_standby_status", status, &n, nullptr, 0) &&
+           n >= sizeof(dark) && n <= sizeof(status) && status[n - 1] == '\0' &&
+           !memcmp(status, dark, sizeof(dark) - 1);
+}
+
 static BOOL isSessionOnConsole(void) {
     NSDictionary *sess = CFBridgingRelease(CGSessionCopyCurrentDictionary());
     if (!sess || [sess[@"CGSSessionScreenIsLocked"] boolValue]) return NO;
@@ -869,6 +881,7 @@ static void onExtKbdRemoved(void * _Nullable ctx, IOReturn res, void * _Nullable
     if (_applyingRotation) return;
     if (!isSessionOnConsole()) return;
     CGDirectDisplayID panel = OPDPanelDisplayID();
+    [self updateOrientationTimerForPanel:panel];
     int32_t nowDeg = panel ? readCurrentDisplayRotationDeg(panel) : _displayRotDeg;
     uint32_t nowScale = readCurrentEffectiveScaleMilli(panel);
     BOOL changed = (nowDeg != _displayRotDeg) || (nowScale != 0u && nowScale != _displayScaleMilli);
@@ -1280,8 +1293,14 @@ static void onTouchScreenReport(void * _Nullable ctx, IOReturn result, void * _N
 }
 
 - (void)updateOrientationTimer {
+    const bool eligible = _bridgeRunning && !_keyboardAsleep && geteuid() >= 500 &&
+                          _cfg.autoRotateEnable && !_cfg.rotationLocked;
+    [self updateOrientationTimerForPanel:eligible ? OPDPanelDisplayID() : 0];
+}
+
+- (void)updateOrientationTimerForPanel:(CGDirectDisplayID)panel {
     const bool enabled = geteuid() >= 500 && _cfg.autoRotateEnable && !_cfg.rotationLocked;
-    if (!_bridgeRunning || _keyboardAsleep || !enabled) {
+    if (!_bridgeRunning || _keyboardAsleep || !enabled || !canRotatePanel(panel) || panelBacklightOff()) {
         [_orientationTimer invalidate];
         _orientationTimer = nil;
         if (!enabled) _manualTurn = -1;
@@ -1291,8 +1310,8 @@ static void onTouchScreenReport(void * _Nullable ctx, IOReturn result, void * _N
     if (_orientationTimer) return;
     __weak __typeof__(self) weakSelf = self;
     _orientationTimer = [NSTimer timerWithTimeInterval:TB710FUTurnFilter::pollSeconds repeats:YES block:^(NSTimer *t) {
-        (void)t;
-        [weakSelf checkKernelOrientProperty];
+        OPDTouchBridge *s = weakSelf;
+        if (s && s->_orientationTimer == t) [s checkKernelOrientProperty];
     }];
     _orientationTimer.tolerance = TB710FUTurnFilter::tolerance;
     [[NSRunLoop mainRunLoop] addTimer:_orientationTimer forMode:NSRunLoopCommonModes];
@@ -1993,12 +2012,15 @@ static int readCurrentIntPref(CFStringRef key, CFStringRef domain, int fallback)
 }
 
 - (void)pollKernelModeAndPrefsLight {
-    if (![self desktopInputReadyForPoll]) return;
+    if (![self desktopInputReadyForPoll]) {
+        if (_orientationTimer) [self updateOrientationTimerForPanel:0];
+        return;
+    }
     [self reconnectIOKitIfNeeded];
-    [self updateOrientationTimer];
+    CGDirectDisplayID panel = OPDPanelDisplayID();
+    [self updateOrientationTimerForPanel:panel];
     [self refreshHardwareKeyboard];
     [self checkKernelGestureAction];
-    CGDirectDisplayID panel = OPDPanelDisplayID();
     int32_t nowDeg = panel ? readCurrentDisplayRotationDeg(panel) : _displayRotDeg;
     uint32_t nowScale = readCurrentEffectiveScaleMilli(panel);
     BOOL dispChanged = (nowDeg != _displayRotDeg) || (nowScale != 0u && nowScale != _displayScaleMilli);

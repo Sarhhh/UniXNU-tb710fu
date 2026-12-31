@@ -4,7 +4,48 @@ import SwiftUI
 
 private actor TBOutputWorker {
     func run(_ action: TBAudioCommand) throws -> TBAudioSnapshot {
-        try action.run(TBSystemOutput())
+        // A device change can take time. Drop a hidden page's queued read,
+        // but always finish an explicit change even if the user leaves.
+        if action == .refresh { try Task.checkCancellation() }
+        return try action.run(TBSystemOutput())
+    }
+}
+
+// The control window stays allocated after close. SwiftUI disappearance
+// alone cannot stop polling, and another OPD window can become key.
+@MainActor
+final class TBOutputRefresh {
+    var pageVisible = false { didSet { reconcile() } }
+    var windowIsKey = false { didSet { reconcile() } }
+    var appActive = false { didSet { reconcile() } }
+    var systemSleeping = false { didSet { reconcile() } }
+    private(set) var task: Task<Void, Never>?
+    private let onForeground: @MainActor () -> Void
+    private let read: @MainActor () async -> Void
+
+    init(onForeground: @escaping @MainActor () -> Void = {},
+         read: @escaping @MainActor () async -> Void) {
+        self.onForeground = onForeground
+        self.read = read
+    }
+    deinit { task?.cancel() }
+
+    private func reconcile() {
+        guard pageVisible && windowIsKey && appActive && !systemSleeping else {
+            task?.cancel()
+            task = nil
+            return
+        }
+        guard task == nil else { return }
+        task = Task { @MainActor [onForeground, read] in
+            guard !Task.isCancelled else { return }
+            onForeground()
+            while !Task.isCancelled {
+                await read()
+                do { try await Task.sleep(for: .seconds(2), tolerance: .milliseconds(250)) }
+                catch { return }
+            }
+        }
     }
 }
 
@@ -15,29 +56,80 @@ final class TBOutputModel: ObservableObject {
     @Published private(set) var issue: String?
     private let worker = TBOutputWorker()
     private var revision: UInt64 = 0
+    let idleService: OPDAudioIdleService
+    lazy var polling = TBOutputRefresh(onForeground: { [weak self] in
+        // Once on entry or return from System Settings, never on the HAL timer.
+        self?.idleService.refresh()
+    }) { [weak self] in await self?.update(.refresh) }
 
-    init(snapshot: TBAudioSnapshot? = nil) { self.snapshot = snapshot }
+    init(snapshot: TBAudioSnapshot? = nil, idleService: OPDAudioIdleService? = nil) {
+        self.snapshot = snapshot
+        self.idleService = idleService ?? OPDAudioIdleService()
+    }
 
     func update(_ command: TBAudioCommand) async {
         if busy { return }
         let change = command != .refresh
-        if change { busy = true }
+        if change {
+            busy = true
+            OPDAudioIdleService.requestRelease()
+        }
         revision &+= 1
         let token = revision
         defer { if change { busy = false } }
         do {
             let value = try await worker.run(command)
-            guard revision == token else { return }
+            guard revision == token, change || !Task.isCancelled else { return }
             if value != snapshot { snapshot = value }
             if change || issue == TBAudioError.unavailable.message { issue = nil }
         } catch {
-            guard revision == token else { return }
+            guard revision == token, change || !Task.isCancelled else { return }
             issue = (error as? TBAudioError ?? .unavailable).message
             if !change { snapshot = nil }
         }
     }
 
-    func refresh() { issue = nil; Task { await update(.refresh) } }
+    func refresh() {
+        idleService.refresh()
+        issue = nil
+        Task { await update(.refresh) }
+    }
+}
+
+@available(macOS 26.0, *)
+private struct OPDAudioIdleSection: View {
+    @ObservedObject var service: OPDAudioIdleService
+
+    var body: some View {
+        Section {
+            Toggle(isOn: Binding(
+                get: { service.status == .enabled },
+                set: { service.setEnabled($0) }
+            )) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("锁屏音频省电")
+                    Text(service.busy ? "正在检查系统状态…" : service.status?.title ?? "正在读取状态…")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }
+            }
+            .toggleStyle(.switch)
+            .disabled(service.busy || service.status?.canToggle != true)
+            if service.status == .pending {
+                HStack {
+                    Button("打开登录项设置") { service.openLoginItems() }
+                    Spacer()
+                    Button("撤销申请") { service.setEnabled(false) }
+                }
+                .disabled(service.busy)
+            }
+            if let issue = service.issue {
+                Label(issue, systemImage: "exclamationmark.triangle")
+                    .font(.callout).foregroundStyle(.orange)
+            }
+        } footer: {
+            Text("仅在锁屏并息屏、没有播放声音且音频服务持续占用过高时，短暂暂停音频服务。锁屏后首次出声可能稍有延迟。")
+        }
+    }
 }
 
 @available(macOS 26.0, *)
@@ -95,6 +187,8 @@ struct TBOutputPanel: View {
                 Text("使用 USB-C 耳机或扩展坞声卡时，在这里选择对应设备。应用内单独指定的输出保持不变。")
             }
 
+            OPDAudioIdleSection(service: model.idleService)
+
             if let state = model.snapshot {
                 Section {
                     if let enabled = state.dp.preferred {
@@ -130,23 +224,5 @@ struct TBOutputPanel: View {
             }
         }
         .formStyle(.grouped)
-    }
-}
-
-@available(macOS 26.0, *)
-struct TBOutputSettingsView: View {
-    @StateObject private var model = TBOutputModel()
-    var body: some View {
-        TBOutputPanel(model: model)
-            .task {
-                // Refresh only this visible page. The DP worker can take time
-                // to train a new monitor. Never wait on it on the UI thread.
-                await model.update(.refresh)
-                while !Task.isCancelled {
-                    do { try await Task.sleep(for: .seconds(2)) } catch { return }
-                    guard NSApp.isActive, NSApp.keyWindow?.isVisible == true else { continue }
-                    await model.update(.refresh)
-                }
-            }
     }
 }

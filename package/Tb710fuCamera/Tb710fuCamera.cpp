@@ -1682,11 +1682,11 @@ static int startCameraWorker(bool bootDelay)
 extern "C" void tb710fu_camera_start(void)
 {
     if (!ensureCameraLock()) { gCam.err = ENOMEM; return; }
-    unsigned enabled = 1;
+    unsigned enabled = 0;
     (void)PE_parse_boot_argn("tb710fu-cam", &enabled, sizeof(enabled));
     // Pre-reserve contiguous 2x6 MiB ping-pong DMA buffers at +3s while RAM is
-    // unfragmented; if enabled (default 1; pass tb710fu-cam=0 to keep idle),
-    // bring up camera CCI/SMMU + Virtual UVC at +11s after Iris33 settles.
+    // unfragmented; keep camera CAMCC/GDSC/VFE off at boot unless requested
+    // via boot-arg tb710fu-cam=1 or sysctl kern.tb710fu_cam_enable=1.
     thread_t thr = nullptr;
     if (kernel_thread_start(cameraDmaReserveWorker, enabled ? (void *)1 : nullptr, &thr) == KERN_SUCCESS) {
         thread_deallocate(thr);

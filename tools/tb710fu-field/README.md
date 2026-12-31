@@ -50,6 +50,105 @@ A current limit cannot establish input current. When USB input is below
 positive battery power the tool preserves the readings and flags the mismatch.
 A request or a registry reading cannot verify the protocol on a cable.
 
+## Battery-only idle and sleep intervals
+
+Use two single samples on the tablet. Disconnect USB and chargers, wait for
+a new battery cycle and record brightness, refresh rate, radios, accessories
+and power mode. Keep those settings fixed for each comparison. Avoid polling
+over SSH or CDC during the interval.
+
+```sh
+./tb710fu-check --power > before.json
+# Leave the tablet idle or put it to sleep. After waking, wait for a fresh battery cycle.
+./tb710fu-check --power > after.json
+./tb710fu-compare --idle before.json after.json
+```
+
+The interval must stay within one boot, kernel and power mode. The tool checks
+external power and charging independently, rejects a changed USB event counter,
+and requires a new power cycle. Two endpoints alone cannot rule out unreported
+power changes in between. Keep `pmset -g batt` and the relevant sleep/wake
+times from `pmset -g log` locally for comparison.
+
+With the timestamped battery driver, the full registry read includes the awake and
+continuous clocks from the latest completed publication. The two
+`sample_age_*_ms` fields report its age at each endpoint. Wait for a fresh cycle
+if the publication predates a sleep, is over 90 seconds old (a 60 second
+refresh plus transport margin), is in progress, or the clock pair is missing
+on only one side. A zero continuous stamp also rejects a cycle that crossed
+sleep between the first GET and publication, or lacked fresh presence,
+status, capacity or external power data. Allow the next complete refresh.
+A pair of older snapshots remains comparable with both ages
+reported as null. This measures software publication age. The fuel gauge may
+have its own internal sampling delay.
+
+The optional `standby` group comes from `kern.tb710fu_standby_status`. It
+records completed backlight transitions under the driver lock. Saved
+brightness and the WindowServer display state can both differ from this
+reading. The driver maintains a cumulative counter on transitions and reads,
+without a timer. Its awake clock excludes platform sleep.
+
+- `dark_awake_seconds` and `lit_awake_seconds` partition that clock. They are
+  independent of the sleep estimate below. `edges` also catches quick
+  off/on reversals. `off_start` and `off_end` describe the two endpoints.
+- `keep_start`, `keep_end` and `keep_changes` track the screen-off networking
+  setting. Split runs if it changed. `ready_start` and `ready_end` describe
+  board wake setup. The raw snapshots include its error code.
+- `requests` counts key and cover requests to the power domain. `will`,
+  `cancel` and `powered` count PM notifications. `entries` and `restores`
+  count the platform path and the board callback. They do not measure
+  duration. A cancelled request can blank the panel without reaching standby.
+- The group is null with older kernels, unavailable endpoints, a new panel
+  failure, an inconsistent transition count or clocks too far apart. Retain
+  the raw battery interval but exclude it from backlight comparisons.
+- `pogo_dark_waits` counts detached keyboard worker waits with
+  GPIO81 detection shared by the key poller. Missing values are null.
+
+The optional `penSleep` group is separate from the sleep clocks and power
+source. It takes numeric snapshots of `kern.tb710fu_pen_sleep_status` and
+does not access reports. Keep pen support on at both endpoints. `enabled`
+is the separate guard setting. A mid-run guard toggle, a wrap or a missing
+counter invalidates this group. `settled` means no outstanding lease at
+either endpoint and equal acquisition and release deltas. Check that
+`acquired` actually increased. A settled run with no acquisition proves
+nothing about the pointer. A positive `tickles` delta counts only the
+specific HID fallback that the power domain ignored. The last result and
+latency are shown only for a new attempt. The matching input driver reports
+acquisition, release, timeout and cancellation separately.
+
+The optional `idleStats` group reads `kern.tb710fu_idle_stats` only when a
+snapshot is emitted. Both `--idle` and `--delta` return same-boot increments.
+Use snapshots outside the measurement window. A live poll can change the
+very CPU, network and display decisions under study.
+
+- `csw`, `idle_filtered`, `initiated_rises` and `quantum_up` aggregate the
+  scheduler's per-CPU totals. `lit_quiet_waits` counts extended requests,
+  `short_frame_tails` early releases, and `cpu_dark_long` / `cpu_dark_short`
+  the 1000 / 250 ms choices.
+- `sparse_samples` and `display_rises` track GPU samples and successful
+  extra display votes. `gpu_dark` counts 1000 ms idle requests.
+- `burst_waits`, `quiet_waits` and `wifi_dark` count associated 2 / 8 / 40 ms
+  intervals that reached the scheduler. `ssc_dark_long` and `ssc_dark_retry`
+  count 5 s and 1 s sensor wait selections.
+- `cdc_dark_waits` counts extended CDC waits with confirmed detach.
+  This extension is independent of the prior 16 fields. A missing driver
+  returns -1 in the raw sysctl. A delta is absent or null if unavailable.
+- Events can interrupt a wait immediately. These numbers cannot be summed
+  into elapsed time, hardware wakeups, energy or frame rate. Missing providers,
+  an older format, a wrap or a malformed counter make this group null without
+  discarding the independent battery and backlight evidence.
+
+`reported_sleep_seconds` is the increase in continuous time beyond awake
+Mach time. A dark panel alone does not establish sleep. Check this duration
+against an independent clock, especially on builds missing wake-time clock
+correction. Wall and continuous intervals must agree within two seconds.
+Use the `gauge` readings from the per-cycle BatteryData dictionary. A missing
+raw sample leaves mAh fields null even when an older top-level value exists.
+`interval_mah_per_hour` uses positive net mAh loss over the **whole interval**,
+including transitions. A flat or rising reading gives no discharge rate.
+Repeat long runs and compare intervals with similar awake time and starting
+charge. The driver reports whole mAh. Each kernel needs its own pair.
+
 ## Paired media runs
 
 ```sh

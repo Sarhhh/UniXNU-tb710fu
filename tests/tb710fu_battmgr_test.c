@@ -881,55 +881,40 @@ static void test_configured_sdp(void)
     Tb710fuBattmgr bm;
     tb710fu_battmgr_init(&bm);
     uint8_t out[TB710FU_BATTMGR_REQUEST_BYTES], reply[24];
+    /* Without explicit usb-sdp-ma, all port types (including active SDP and
+     * Type-C) stay completely under ADSP firmware control. */
     usb_cycle(&bm, 1, 450000, 100000, -1, 0);
-    CHECK(!bm.limit_due);  /* unconfigured or auto disabled */
+    CHECK(!bm.limit_due);
     tb710fu_battmgr_usb_session(&bm, 1);
-    usb_cycle(&bm, 1, 450000, 100000, -1, 1);
+    usb_cycle(&bm, 1, 2000000, 100000, -1, 1);
+    CHECK(!bm.limit_due);
+    usb_cycle(&bm, 5, 2000000, 450000, -1, 1);
+    CHECK(!bm.limit_due);
+    /* Explicit usb-sdp-ma retains manual override for SDP (1) and CDP (3). */
+    bm.sdp_limit_ua = 1500000;
+    usb_cycle(&bm, 1, 2000000, 500000, -1, 1);
     CHECK(tb710fu_battmgr_next(&bm, out) == sizeof out);
     CHECK(get32(out + 8) == TB710FU_BATTMGR_OP_USB_SET);
-    CHECK(get32(out + 16) == 5 && get32(out + 20) == 450000);
+    CHECK(get32(out + 16) == 5 && get32(out + 20) == 1500000);
     frame(reply, TB710FU_BATTMGR_OP_USB_SET, 5, 0, 0);
     CHECK(tb710fu_battmgr_receive(&bm, reply, sizeof reply) == BmAnswer);
     runCycle(&bm, 0);  /* readback now reports PD */
     CHECK(!bm.limit_due && bm.limit_sets == 1);
-    usb_cycle(&bm, 1, 2000000, 100000, -1, 1);
-    CHECK(bm.limit_due == 1500000);
-    usb_cycle(&bm, 5, 2000000, 450000, -1, 1);
-    CHECK(bm.limit_due == 2000000);
-    tb710fu_battmgr_usb_session(&bm, 0);
-    CHECK(tb710fu_battmgr_next(&bm, out) == 0);  /* removed before send */
-    tb710fu_battmgr_usb_session(&bm, 2);
-    usb_cycle(&bm, 1, 450000, 100000, -1, 3);
-    CHECK(!bm.limit_due);  /* new host halfway through the sample */
-    const int missing[] = {BmUsbOnline, BmUsbAdapter, BmUsbLimit, BmUsbMax, BmRealType};
-    for (unsigned i = 0; i < sizeof missing / sizeof missing[0]; ++i) {
-        usb_cycle(&bm, 1, 450000, 100000, missing[i], 3);
+    /* Non-SDP/non-CDP ports (Type-C, PD, DCP) stay untouched even with manual override. */
+    for (unsigned port = 2; port <= 8; ++port) {
+        if (port == 3) continue;
+        usb_cycle(&bm, port, 2200000, 100000, -1, 1);
         CHECK(!bm.limit_due);
     }
-    for (unsigned port = 2; port <= 8; ++port) {
-        usb_cycle(&bm, port, 2200000, 100000, -1, 3);
-        if (port == 3) {
-            CHECK(bm.limit_due == 1500000);
-        } else if (port == 5) {
-            CHECK(bm.limit_due == 2000000);
-        } else {
-            CHECK(!bm.limit_due);
-        }
-    }
-    usb_cycle(&bm, 1, 450000, 0, -1, 3);
-    CHECK(!bm.limit_due);
-    usb_cycle(&bm, 1, INT32_MAX, 100000, -1, 3);
-    CHECK(!bm.limit_due);
-    usb_cycle(&bm, 1, 0, 100000, -1, 3);
-    CHECK(!bm.limit_due);
-    usb_cycle(&bm, 1, 450000, 450000, -1, 3);
-    CHECK(!bm.limit_due);
+    /* Retry cap (3 tries) on manual SDP override. */
+    tb710fu_battmgr_init(&bm);
+    bm.sdp_limit_ua = 900000;
     for (unsigned i = 0; i < 3; ++i) {
-        usb_cycle(&bm, 1, 450000, 100000, -1, 3);
-        CHECK(tb710fu_battmgr_next(&bm, out) == sizeof out && get32(out + 20) == 450000);
+        usb_cycle(&bm, 1, 900000, 100000, -1, 0);
+        CHECK(tb710fu_battmgr_next(&bm, out) == sizeof out && get32(out + 20) == 900000);
         tb710fu_battmgr_timeout(&bm);
     }
-    usb_cycle(&bm, 1, 450000, 100000, -1, 3);
+    usb_cycle(&bm, 1, 900000, 100000, -1, 0);
     CHECK(!bm.limit_due && bm.limit_tries == 3);
 }
 

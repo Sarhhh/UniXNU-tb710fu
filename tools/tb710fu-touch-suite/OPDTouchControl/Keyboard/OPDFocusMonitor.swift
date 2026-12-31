@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Layer 1 iPadOS-style Auto-Popup / Auto-Dismiss Focus Monitor powered by
-// event-driven AXObserver + NSWorkspace + early mouseDown/mouseUp monitors (ZERO polling!).
-//
-// Graceful Layer 0 degradation: if AXIsProcessTrusted() == false, stays completely
-// idle (0% CPU, 0 permission popups) while Layer 0 manual keyboard stays 100% functional.
+// Event-driven focus tracking, with a desktop secure-input fallback for
+// password sheets that suppress event monitors. Never request AX access here.
 
 import AppKit
 @preconcurrency import ApplicationServices
@@ -37,6 +34,34 @@ private struct OPDAXInspectionResult: @unchecked Sendable {
     let element: AXUIElement?
 }
 
+// A confirmed lock has no desktop transition to observe. An unlock delivered
+// before this session owns the console still needs the existing retry.
+@MainActor
+final class OPDSecureInputWatch {
+    private(set) var timer: Timer?
+
+    func reconcile(started: Bool, locked: Bool, deferredUnlock: Bool,
+                   check: @escaping @MainActor () -> Void) {
+        guard started, !locked || deferredUnlock else {
+            timer?.invalidate()
+            timer = nil
+            return
+        }
+        guard timer == nil else { return }
+        let next = Timer(timeInterval: 0.5, repeats: true) { [weak self] source in
+            // Installed on the main run loop only. Don't leave a queued task
+            // that could evaluate an old session after a lock/unlock pair.
+            MainActor.assumeIsolated {
+                guard let self, self.timer === source else { source.invalidate(); return }
+                check()
+            }
+        }
+        next.tolerance = 0.25
+        timer = next
+        RunLoop.main.add(next, forMode: .common)
+    }
+}
+
 @available(macOS 26.0, *)
 @MainActor
 final class OPDFocusMonitor {
@@ -51,7 +76,6 @@ final class OPDFocusMonitor {
     private let observerQueue = DispatchQueue(label: "org.unixnu.opdtouch.axobserver", qos: .userInitiated)
     private var observerInstall: DispatchWorkItem?
     private var observerRevision: UInt64 = 0
-    private let systemWideElement: AXUIElement = AXUIElementCreateSystemWide()
     // Stage 1 (P0): Dedicated high-priority serial background queue for all AXUIElement Mach IPC
     // so slow foreground apps (Electron/Safari/etc.) NEVER stall @MainActor / 120 Hz UI rendering!
     private let axQueue = DispatchQueue(label: "org.unixnu.opdtouch.axfocus", qos: .userInteractive)
@@ -75,7 +99,7 @@ final class OPDFocusMonitor {
     private var doubleTapUpWork: DispatchWorkItem?
     private var doubleTapBurstWorks: [DispatchWorkItem] = []
     private var secureCheckWorks: [DispatchWorkItem] = []
-    private var secureWatchTimer: Timer?
+    private let secureWatch = OPDSecureInputWatch()
     private var workspaceObservers: [NSObjectProtocol] = []
     private var mouseDownMonitor: Any?
     private var mouseUpMonitor: Any?
@@ -161,7 +185,6 @@ final class OPDFocusMonitor {
     init(keyboard: OPDKeyboardController, bridge: OPDTouchBridge) {
         self.keyboard = keyboard
         self.bridge = bridge
-        AXUIElementSetMessagingTimeout(systemWideElement, 0.08)
     }
 
     /// Asynchronously reads up to 64 characters before the text caret from the currently focused AX element
@@ -172,6 +195,10 @@ final class OPDFocusMonitor {
             return
         }
         axQueue.async {
+            guard Self.externalOwner(elem) != nil else {
+                Task { @MainActor in completion("") }
+                return
+            }
             AXUIElementSetMessagingTimeout(elem, 0.025)
             var valRef: CFTypeRef?
             guard AXUIElementCopyAttributeValue(elem, kAXValueAttribute as CFString, &valRef) == .success,
@@ -367,7 +394,7 @@ final class OPDFocusMonitor {
         }
 
         wasSecureInputActive = IsSecureEventInputEnabled()
-        startSecureInputWatcher()
+        reconcileSecureInputWatcher()
         if let front = NSWorkspace.shared.frontmostApplication {
             handleFrontAppChanged(pid: front.processIdentifier)
         }
@@ -379,7 +406,7 @@ final class OPDFocusMonitor {
         isStarted = false
         evalGeneration &+= 1
         doubleTapGeneration &+= 1
-        stopSecureInputWatcher()
+        reconcileSecureInputWatcher()
         cancelPendingDebounces()
         detachObserver()
         let wsnc = NSWorkspace.shared.notificationCenter
@@ -430,25 +457,11 @@ final class OPDFocusMonitor {
         secureCheckWorks.removeAll()
     }
 
-    /// Coalesced ultra-low-cost (0.5s, tolerance 0.25s, ~15us, ZERO AX IPC) watcher for
-    /// IsSecureEventInputEnabled() transitions. Required because EnableSecureEventInput() blocks
-    /// global NSEvent monitors and SecurityAgent XPC password sheets can appear without firing
-    /// NSWorkspace.didActivateApplicationNotification.
-    private func startSecureInputWatcher() {
-        stopSecureInputWatcher()
-        let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.checkSecureInputTransition(trigger: "secure_watch")
-            }
+    private func reconcileSecureInputWatcher() {
+        secureWatch.reconcile(started: isStarted, locked: notifiedScreenLocked,
+                              deferredUnlock: unlockWhileInactive) { [weak self] in
+            self?.checkSecureInputTransition(trigger: "secure_watch")
         }
-        t.tolerance = 0.25
-        RunLoop.main.add(t, forMode: .common)
-        secureWatchTimer = t
-    }
-
-    private func stopSecureInputWatcher() {
-        secureWatchTimer?.invalidate()
-        secureWatchTimer = nil
     }
 
     // A lock-screen tap must never become a desktop show request after unlock.
@@ -479,11 +492,15 @@ final class OPDFocusMonitor {
         wasScreenLocked = locked
         wasSecureInputActive = IsSecureEventInputEnabled()
         invalidateSessionRequests()
+        reconcileSecureInputWatcher()
+        // Includes an early unlock subsequently confirmed on this console.
+        if !locked { keyboard?.desktopAudioRestored() }
     }
 
     func deferKeyboardUnlock() {
         // Direct fast user switching may not send screenIsLocked at all.
         unlockWhileInactive = notifiedScreenLocked
+        reconcileSecureInputWatcher()
     }
 
     func desktopSessionResigned() {
@@ -528,9 +545,10 @@ final class OPDFocusMonitor {
     /// pops keyboard on Secure Event Input rising edge (false -> true) and auto-hides when
     /// the password prompt closes (true -> false).
     private func checkSecureInputTransition(trigger: String) {
+        guard isStarted else { return }
         if unlockWhileInactive { reconcileConsoleUnlock() }
-        let nowSecure = IsSecureEventInputEnabled()
         guard !notifiedScreenLocked else { return }
+        let nowSecure = IsSecureEventInputEnabled()
         // An unreadable or switched-out session blocks desktop UI. It is
         // never a positive signal to initiate another user switch.
         var locked = false
@@ -639,6 +657,7 @@ final class OPDFocusMonitor {
 
     private func attachObserver(to pid: pid_t) {
         detachObserver()
+        guard pid > 0, pid != getpid() else { return }
         activePID = pid
         let revision = observerRevision
         let queue = observerQueue
@@ -826,6 +845,55 @@ final class OPDFocusMonitor {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.035, execute: work)
     }
 
+    // A system-wide AX query can synchronously enter our own SwiftUI hierarchy
+    // before returning a PID. Route by window number first, then use app-scoped
+    // AX only. Never retain window metadata or read an OPD editor's contents.
+    private nonisolated static func externalOwner(_ element: AXUIElement) -> pid_t? {
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(element, &pid) == .success, pid > 0, pid != getpid() else { return nil }
+        return pid
+    }
+
+    private nonisolated static func externalTarget(windowNumber: Int, fallback: pid_t) -> pid_t? {
+        var pid = fallback
+        if windowNumber > 0, let number = CGWindowID(exactly: windowNumber),
+           let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, number) as? [[String: Any]],
+           let owner = info.first?[kCGWindowOwnerPID as String] as? NSNumber {
+            pid = owner.int32Value
+        }
+        return pid > 0 && pid != getpid() ? pid : nil
+    }
+
+    private nonisolated static func externalFocus(_ app: AXUIElement) -> AXUIElement? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &value) == .success,
+              let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        let element = value as! AXUIElement
+        return externalOwner(element) != nil ? element : nil
+    }
+
+    private func showForLocalEditor(in window: NSWindow, at point: NSPoint, keyboard: OPDKeyboardController) {
+        guard let editor = window.firstResponder as? NSTextView, editor.isEditable,
+              editor.window === window, !editor.isHiddenOrHasHiddenAncestor else { return }
+        let frame = window.convertToScreen(editor.convert(editor.visibleRect, to: nil))
+        guard !frame.isEmpty, frame.insetBy(dx: -8, dy: -8).contains(point) else { return }
+        cancelDoubleTapBurst()
+        pendingDoubleTapUpCheck = false
+        hideWork?.cancel()
+        hideWork = nil
+        lastFocusedElement = nil
+        lastFocusedPID = getpid()
+        lastFocusedFrameInScreen = frame
+        currentFocusedHash = 0
+        suppressedElementHash = 0
+        lastInputContextKind = .normal
+        lastAutoShowTime = CACurrentMediaTime()
+        let ctx = OPDFocusPerfContext(trigger: "doubleTap_local", pid: getpid(), role: "NSTextView",
+                                      tTapDown: lastTapDownTime, tEventStart: lastAutoShowTime,
+                                      tAxFetchMs: 0, tEditableMs: 0, focusedFrameInScreen: frame)
+        keyboard.show(animated: true, perfContext: ctx)
+    }
+
     private func evaluateDoubleTapShowAsync(at clickLoc: NSPoint, allowSelfPid: Bool, isFollowup: Bool) {
         guard !isSessionScreenLocked(), let kbd = keyboard, kbd.doubleTapToShowEnabled, !kbd.isVisible else {
             pendingDoubleTapUpCheck = false
@@ -862,36 +930,25 @@ final class OPDFocusMonitor {
         doubleTapGeneration &+= 1
         let gen = doubleTapGeneration
         let t0 = CACurrentMediaTime()
-        let sysElem = systemWideElement
-        let fallbackPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? activePID
-        let selfPid = ProcessInfo.processInfo.processIdentifier
+        let number = NSWindow.windowNumber(at: clickLoc, belowWindowWithWindowNumber: 0)
+        if number > 0, let local = NSApp.window(withWindowNumber: number) {
+            evalGeneration &+= 1
+            if allowSelfPid { showForLocalEditor(in: local, at: clickLoc, keyboard: kbd) }
+            return
+        }
+        let fallback = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? activePID
         let primaryMaxY = (NSScreen.screens.first ?? NSScreen.main)?.frame.maxY ?? 0
-        let shouldTryManualAx = !isFollowup && fallbackPid != 0 && fallbackPid != selfPid && !manualAxEnabledPIDs.contains(fallbackPid)
-
+        let enabledPIDs = manualAxEnabledPIDs
         axQueue.async { [weak self] in
+            guard let fallbackPid = Self.externalTarget(windowNumber: number, fallback: fallback) else { return }
+            let shouldTryManualAx = !isFollowup && fallbackPid == fallback && !enabledPIDs.contains(fallbackPid)
             let tAx0 = CACurrentMediaTime()
             let axTimeout: Float = 0.12
-            var focusedRef: CFTypeRef?
-            let rc = AXUIElementCopyAttributeValue(sysElem, kAXFocusedUIElementAttribute as CFString, &focusedRef)
+            let app = AXUIElementCreateApplication(fallbackPid)
+            AXUIElementSetMessagingTimeout(app, axTimeout)
+            let targetElem = Self.externalFocus(app)
             let tAxMs = (CACurrentMediaTime() - tAx0) * 1000.0
-            var targetElem: AXUIElement?
-            var elemPid: pid_t = fallbackPid
-            if rc == .success, let focusedRef, CFGetTypeID(focusedRef) == AXUIElementGetTypeID() {
-                let el = focusedRef as! AXUIElement
-                AXUIElementGetPid(el, &elemPid)
-                if allowSelfPid || elemPid != selfPid {
-                    targetElem = el
-                }
-            } else if fallbackPid != 0 && (allowSelfPid || fallbackPid != selfPid) {
-                let appElem = AXUIElementCreateApplication(fallbackPid)
-                AXUIElementSetMessagingTimeout(appElem, axTimeout)
-                var f2: CFTypeRef?
-                if AXUIElementCopyAttributeValue(appElem, kAXFocusedUIElementAttribute as CFString, &f2) == .success,
-                   let f2, CFGetTypeID(f2) == AXUIElementGetTypeID() {
-                    targetElem = (f2 as! AXUIElement)
-                    elemPid = fallbackPid
-                }
-            }
+            let elemPid = targetElem.flatMap { Self.externalOwner($0) } ?? fallbackPid
 
             // Walk up to 8 ancestors on the focused element too: WebKit/Electron/Notes/SwiftUI
             // frequently report a leaf AXStaticText or inline wrapper as AXFocusedUIElement.
@@ -914,23 +971,19 @@ final class OPDFocusMonitor {
                 let qx = Float(clickLoc.x)
                 let qy = Float(primaryMaxY - clickLoc.y)
                 var hitRef: AXUIElement?
-                if AXUIElementCopyElementAtPosition(sysElem, qx, qy, &hitRef) == .success, let hitEl = hitRef {
+                if AXUIElementCopyElementAtPosition(app, qx, qy, &hitRef) == .success, let hitEl = hitRef {
                     var cur: AXUIElement? = hitEl
                     for depth in 0..<10 {
-                        guard let el = cur else { break }
-                        var hPid: pid_t = 0
-                        AXUIElementGetPid(el, &hPid)
-                        if allowSelfPid || hPid != selfPid {
-                            let hRes = Self.inspectElementOffMain(el, pid: hPid, tAxMs: tAxMs, timeout: axTimeout)
-                            if depth == 0 { hitRoleForLog = hRes.role }
-                            if hRes.editable {
-                                res = hRes
-                                matchedByHitTest = true
-                                break
-                            }
-                            if hRes.role == "AXWindow" || hRes.role == "AXApplication" {
-                                break
-                            }
+                        guard let el = cur, let hPid = Self.externalOwner(el) else { break }
+                        let hRes = Self.inspectElementOffMain(el, pid: hPid, tAxMs: tAxMs, timeout: axTimeout)
+                        if depth == 0 { hitRoleForLog = hRes.role }
+                        if hRes.editable {
+                            res = hRes
+                            matchedByHitTest = true
+                            break
+                        }
+                        if hRes.role == "AXWindow" || hRes.role == "AXApplication" {
+                            break
                         }
                         var pRef: CFTypeRef?
                         if AXUIElementCopyAttributeValue(el, kAXParentAttribute as CFString, &pRef) == .success,
@@ -1059,34 +1112,19 @@ final class OPDFocusMonitor {
         evalGeneration &+= 1
         let gen = evalGeneration
         let t0 = CACurrentMediaTime()
-        let sysElem = systemWideElement
-        let fallbackPid = activePID
-        let selfPid = ProcessInfo.processInfo.processIdentifier
+        let number = clickLoc.map { NSWindow.windowNumber(at: $0, belowWindowWithWindowNumber: 0) } ?? 0
+        if number > 0, NSApp.window(withWindowNumber: number) != nil { return }
+        let fallback = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? activePID
         let primaryMaxY = (NSScreen.screens.first ?? NSScreen.main)?.frame.maxY ?? 0
         axQueue.async { [weak self] in
+            guard let pid = Self.externalTarget(windowNumber: number, fallback: fallback) else { return }
             let tAx0 = CACurrentMediaTime()
             let axTimeout: Float = 0.08
-            var focusedRef: CFTypeRef?
-            let rc = AXUIElementCopyAttributeValue(sysElem, kAXFocusedUIElementAttribute as CFString, &focusedRef)
+            let app = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(app, axTimeout)
+            let targetElem = Self.externalFocus(app)
             let tAxMs = (CACurrentMediaTime() - tAx0) * 1000.0
-            var targetElem: AXUIElement?
-            var elemPid: pid_t = fallbackPid
-            if rc == .success, let focusedRef, CFGetTypeID(focusedRef) == AXUIElementGetTypeID() {
-                let el = focusedRef as! AXUIElement
-                AXUIElementGetPid(el, &elemPid)
-                if elemPid != selfPid {
-                    targetElem = el
-                }
-            } else if fallbackPid != 0 && fallbackPid != selfPid {
-                let appElem = AXUIElementCreateApplication(fallbackPid)
-                AXUIElementSetMessagingTimeout(appElem, 0.04)
-                var f2: CFTypeRef?
-                if AXUIElementCopyAttributeValue(appElem, kAXFocusedUIElementAttribute as CFString, &f2) == .success,
-                   let f2, CFGetTypeID(f2) == AXUIElementGetTypeID() {
-                    targetElem = (f2 as! AXUIElement)
-                    elemPid = fallbackPid
-                }
-            }
+            let elemPid = targetElem.flatMap { Self.externalOwner($0) } ?? pid
             var res = Self.inspectElementOffMain(targetElem, pid: elemPid, tAxMs: tAxMs, timeout: axTimeout)
             // Fallback hit-test under clickLoc for non-activating overlays (e.g. Spotlight, XPC sheets)
             // whose focused element is not exposed via the previous app's activePID.
@@ -1094,18 +1132,14 @@ final class OPDFocusMonitor {
                 let qx = Float(pt.x)
                 let qy = Float(primaryMaxY - pt.y)
                 var hitRef: AXUIElement?
-                if AXUIElementCopyElementAtPosition(sysElem, qx, qy, &hitRef) == .success, let hitEl = hitRef {
+                if AXUIElementCopyElementAtPosition(app, qx, qy, &hitRef) == .success, let hitEl = hitRef {
                     var cur: AXUIElement? = hitEl
                     for _ in 0..<5 {
-                        guard let el = cur else { break }
-                        var hPid: pid_t = 0
-                        AXUIElementGetPid(el, &hPid)
-                        if hPid != selfPid {
-                            let hRes = Self.inspectElementOffMain(el, pid: hPid, tAxMs: tAxMs, timeout: axTimeout)
-                            if hRes.editable {
-                                res = hRes
-                                break
-                            }
+                        guard let el = cur, let hPid = Self.externalOwner(el) else { break }
+                        let hRes = Self.inspectElementOffMain(el, pid: hPid, tAxMs: tAxMs, timeout: axTimeout)
+                        if hRes.editable {
+                            res = hRes
+                            break
                         }
                         var pRef: CFTypeRef?
                         if AXUIElementCopyAttributeValue(el, kAXParentAttribute as CFString, &pRef) == .success,
@@ -1132,7 +1166,7 @@ final class OPDFocusMonitor {
         let gen = evalGeneration
         let t0 = CACurrentMediaTime()
         let selfPid = ProcessInfo.processInfo.processIdentifier
-        guard pid != 0 && pid != selfPid else { return }
+        guard pid > 0 && pid != selfPid else { return }
         axQueue.async { [weak self] in
             let tAx0 = CACurrentMediaTime()
             let appElem = AXUIElementCreateApplication(pid)
@@ -1251,15 +1285,14 @@ final class OPDFocusMonitor {
         }
         var cur = element
         for _ in 1..<maxDepth {
-            guard let el = cur else { break }
+            guard let el = cur, externalOwner(el) != nil else { break }
             var pRef: CFTypeRef?
             guard AXUIElementCopyAttributeValue(el, kAXParentAttribute as CFString, &pRef) == .success,
                   let pRef, CFGetTypeID(pRef) == AXUIElementGetTypeID() else {
                 break
             }
             let parent = pRef as! AXUIElement
-            var pPid: pid_t = pid
-            AXUIElementGetPid(parent, &pPid)
+            guard let pPid = externalOwner(parent) else { break }
             let pRes = inspectElementOffMain(parent, pid: pPid, tAxMs: tAxMs, timeout: timeout)
             if pRes.editable {
                 return pRes
@@ -1275,7 +1308,7 @@ final class OPDFocusMonitor {
     /// Ultra-fast off-main-thread AX inspection: checks kAXRoleAttribute FIRST (1 single ~0.4ms IPC
     /// for standard AXTextField/AXTextArea instead of 4-6 fallback calls that caused 277ms stalls!).
     private nonisolated static func inspectElementOffMain(_ element: AXUIElement?, pid: pid_t, tAxMs: Double, timeout: Float = 0.025) -> OPDAXInspectionResult {
-        guard let element else {
+        guard let element, externalOwner(element) == pid else {
             return OPDAXInspectionResult(editable: false, role: "", pid: pid, elemHash: 0, tAxMs: tAxMs, tEditMs: 0, focusedFrameTopLeft: .zero, inputContextKind: .normal, element: nil)
         }
         let tEditStart = CACurrentMediaTime()
@@ -1509,6 +1542,7 @@ final class OPDFocusMonitor {
         guard let scr = NSScreen.screens.first ?? NSScreen.main else { return }
         let primaryMaxY = scr.frame.maxY
         axQueue.async {
+            guard Self.externalOwner(rec.windowElement) == rec.pid else { return }
             AXUIElementSetMessagingTimeout(rec.windowElement, 0.04)
             guard let curQuartz = Self.copyRectAttrStatic(rec.windowElement) else { return }
             let curAppKit = opdQuartzToAppKitRect(curQuartz, primaryScreenMaxY: primaryMaxY)

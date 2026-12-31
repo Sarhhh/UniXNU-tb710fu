@@ -15,6 +15,27 @@ def section(source, start, end):
 
 
 class KeyboardLock(unittest.TestCase):
+    def test_tap_probes_route_before_ax_hit_testing(self):
+        # Checking a returned PID is too late if SwiftUI is already re-entered.
+        self.assertNotIn("AXUIElementCreateSystemWide(", FOCUS)
+        self.assertEqual(FOCUS.count("AXUIElementCopyElementAtPosition("), 2)
+        for start, end in (("func evaluateDoubleTapShowAsync(", "func scheduleEarlyMouseDownCheck("),
+                           ("func evaluateSystemFocusedElementAsync(", "func evaluateFocusedElementAsync(")):
+            probe = section(FOCUS, start, end)
+            order = ["NSApp.window(withWindowNumber:", "axQueue.async", "Self.externalTarget(",
+                     "AXUIElementCreateApplication(", "AXUIElementSetMessagingTimeout(app,",
+                     "Self.externalFocus(app)", "AXUIElementCopyElementAtPosition(app,",
+                     "Self.externalOwner(el)", "kAXParentAttribute"]
+            offsets = [probe.index(step) for step in order]
+            self.assertEqual(offsets, sorted(offsets))
+        target = section(FOCUS, "func externalTarget(", "func externalFocus(")
+        self.assertIn("pid > 0 && pid != getpid()", target)
+        local = section(FOCUS, "func showForLocalEditor(", "func evaluateDoubleTapShowAsync(")
+        self.assertIn("editor.isEditable", local)
+        self.assertIn("lastFocusedElement = nil", local)
+        self.assertNotIn("AXUIElement", local)
+        self.assertNotIn("editor.string", local)
+
     def test_missing_observer_retries_only_on_trusted_desktop_refresh(self):
         desktop = section(FOCUS, "private var isUnlockedDesktop:", "private func handleFrontAppChanged(")
         self.assertIn("geteuid() >= 500 && !isSessionScreenLocked()", desktop)

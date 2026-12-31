@@ -16,7 +16,8 @@ REPLIES = r"""
 #include <errno.h>
 #include <stdint.h>
 #include <string.h>
-using user_addr_t = uint8_t *;
+#define user_addr_t tb_test_user_addr_t
+using tb_test_user_addr_t = uint8_t *;
 static int copyout(const void *src, user_addr_t dst, size_t n) {
     memcpy(dst, src, n);
     return 0;

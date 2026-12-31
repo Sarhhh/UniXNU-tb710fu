@@ -30,7 +30,8 @@ class ChannelInfo(unittest.TestCase):
 #include <cstdlib>
 #include <cerrno>
 #define _Static_assert static_assert
-using user_addr_t = uint8_t *;
+#define user_addr_t tb_test_user_addr_t
+using tb_test_user_addr_t = uint8_t *;
 static int copyout(const void *src, user_addr_t dst, size_t n) { memcpy(dst, src, n); return 0; }
 static void *IOMallocData(size_t n) { return malloc(n); }
 static void IOFreeData(void *p, size_t) { free(p); }
@@ -64,7 +65,8 @@ static nw_wifi_status status;
             r"""
 using IOReturn = int;
 enum { kIOReturnSuccess, kIOReturnBadArgument, kIOReturnNotPrivileged, kIOReturnVMError,
-       kIOReturnNoMemory, kKernelRequest, SIOCGA80211=TB_SIOCGA80211, SIOCSA80211=TB_SIOCSA80211 };
+       kIOReturnNoMemory, kKernelRequest };
+constexpr unsigned long SIOCGA80211=TB_SIOCGA80211, SIOCSA80211=TB_SIOCSA80211;
 static int if_ioctl(int, unsigned long op, apple80211req *rq) {
     assert(op==SIOCGA80211);
     return get(*rq);
@@ -101,7 +103,7 @@ static void outer(bool descriptor, unsigned capacity, unsigned length, unsigned 
     apple80211req rq{};
     rq.req_type=207; rq.req_len=length;
     memcpy(input+kRequestAt,&rq,sizeof rq);
-    IOMemoryDescriptor in{input,kInputSize}, out{output,capacity,fail};
+    IOMemoryDescriptor in{input,kInputSize,false}, out{output,capacity,fail};
     IOExternalMethodArguments args{};
     if (descriptor) {
         args.structureInputDescriptor=&in; args.structureOutputDescriptor=&out;
@@ -181,6 +183,8 @@ using u32 = uint32_t;
 using u8 = uint8_t;
 #include <cerrno>
 static bool gPower=true, gParked, locked, boundary_lock, fail_post, pending;
+static uint32_t gParked5GHz, preferredMHz, linkDowns;
+static nw_wifi_status linkBefore{};
 static int gLock=1, n, events[32], gDriverAvailableScans=3;
 static bool radio_parked() { return gParked; }
 static void lck_mtx_lock(int) { assert(!locked); locked = true; }
@@ -195,7 +199,7 @@ static int post_event(unsigned code, void *payload, size_t length) {
 }
 int nw_wifi_scan_pending() { return pending; }
 void nw_wifi_bss_rewind(int all) { assert(all && !locked && !boundary_lock); }
-void nw_wifi_status_get(nw_wifi_status *st) { *st={}; }
+void nw_wifi_status_get(nw_wifi_status *st) { *st=linkBefore; }
 """,
             part(board, "// events\nenum {", "// results of an association"),
             part(board, "enum MenuScanState", "bool gUserJoin;"),
@@ -205,12 +209,16 @@ void nw_wifi_status_get(nw_wifi_status *st) { *st={}; }
 static bool gJoinPending, gUserJoin, gLinkSuppressed, gIf;
 static unsigned gPowerReads, gAssocResult;
 enum { kAssocFailed=2, kPower=19 };
-static void post_link_down(bool,int) { assert(false); }
+static void post_link_down(bool local,int reason) {
+    assert(!locked && !local && !reason && linkBefore.state>=NW_STA_AUTH);
+    linkDowns++;
+}
 static void post_association_result() { assert(false); }
 static void disconnect_user() { assert(false); }
 static void sheng_wifi_wake() { assert(!locked); }
 static void log(int, const char *, ...) {}
-void nw_wifi_power(int enabled) { assert(locked && !enabled); }
+void nw_wifi_power(int enabled) { assert(locked && enabled==(gPower && !gParked)); }
+void nw_wifi_prefer_resume_channel(uint32_t mhz) { assert(locked && gParked); preferredMHz=mhz; }
 int nw_wifi_step() { assert(!locked); return 0; }
 struct PowerReq { unsigned req_len=24; };
 static int copy_in(PowerReq,void *p,size_t len) { memset(p,0,len); return 0; }
@@ -251,7 +259,7 @@ static net_device *nw_cfg80211_primary() { return &net; }
 enum { NW_CONTROL_SCAN_STARTED=1, NW_CONTROL_SCAN_DONE, SCAN_ACK_CANCELLED,
        NW_CONTROL_SCAN_REQUEST, SCAN_ACK_DEFERRED };
 static void lx_log(int,const char *,...) {}
-static struct { unsigned scans; } stats;
+static struct nw_wifi_stats stats;
 #define nw_wifi_stats stats
 struct Row { unsigned long ts; } row{11};
 static bool scan_snapshot(net_device *) {
@@ -263,7 +271,8 @@ static bool scan_snapshot(net_device *) {
             "} return refreshed; }",
             part(driver, "static u64 wildcard_channels(", "static bool scan_snapshot("),
             part(driver, "static int request_scan(", "int nw_wifi_scan("),
-            event, "}",
+            # Only the omitted non-scan cases decode value and length.
+            event.replace("  uint32_t value; size_t length;", ""), "}",
             r"""
 static void check(int count) {
     assert(n==count && !locked && !boundary_lock);
@@ -310,8 +319,22 @@ int main() {
     gDriverAvailableScans=0; gScanning=ScanCachedRefresh;
     sheng_wifi_system_power(false); check(1);
     cached_scan_done(nullptr,ticket); check(0);
-    gParked=false; gDriverAvailableScans=3; gScanning=ScanCached;
+    sheng_wifi_system_power(true); assert(!preferredMHz && !gParked);
+    linkBefore.state=NW_STA_UP; linkBefore.freq_mhz=5785;
+    sheng_wifi_system_power(false); assert(gParked5GHz==5785 && linkDowns==1);
+    sheng_wifi_system_power(true); assert(preferredMHz==5785 && !gParked5GHz);
+    linkBefore.freq_mhz=2412;
+    sheng_wifi_system_power(false); sheng_wifi_system_power(true);
+    assert(!preferredMHz && linkDowns==2);
+    linkBefore.freq_mhz=5785; linkBefore.state=NW_STA_IDLE;
+    sheng_wifi_system_power(false); sheng_wifi_system_power(true);
+    assert(!preferredMHz && linkDowns==2);
+    linkBefore.state=NW_STA_UP;
+    sheng_wifi_system_power(false); assert(gParked5GHz==5785 && linkDowns==3);
+    linkBefore={}; gDriverAvailableScans=3; gScanning=ScanCached;
     assert(power_off()==0 && n==2 && events[0]==10 && events[1]==1); n=0;
+    assert(gParked && !gParked5GHz && !gPower);
+    sheng_wifi_system_power(true); assert(!preferredMHz && !gParked && !gPower);
     cached_scan_done(nullptr,ticket); check(0);
     gPower=true;
     status.state = NW_STA_UP;

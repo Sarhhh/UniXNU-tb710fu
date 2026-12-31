@@ -112,11 +112,16 @@ def check_generated_display():
     end = transformed.index('if(stagedReady)flipStagedNow();', start)
     if 'retireSwap(request,true,latchNow)' not in transformed[start:end]:
         raise SystemExit('staged flip precedes the retirement of the latched surface')
+    scaled_slot = 'const int slot=directSlot(surface,memory,!isScaled);'
+    if (transformed.count(scaled_slot) != 2 or
+            'if(!allowUbwc)tb710fu_dpu_ubwc_note_slot(k,0);' not in transformed or
+            'tb710fu_dpu_ubwc_note_slot(pick,allowUbwc?firstPa:0);' not in transformed):
+        raise SystemExit('scaled scanout must avoid UBWC registration on both new and reused slots')
     direct_order = (
         'const bool directScanout=',
         '!directScanout && !native_legacy_prepare_scanout()',
         'if(directScanout) {',
-        'const int slot=directSlot(surface,memory);',
+        scaled_slot,
         'if(!gpuWrote(request,slot>=0?&directSlots[slot]:nullptr)) {transferred=true;return;}',
         'flip(planeIova,uint32_t(sourceStride),srect[0],srect[1],srect[2],srect[3],slot)',
     )

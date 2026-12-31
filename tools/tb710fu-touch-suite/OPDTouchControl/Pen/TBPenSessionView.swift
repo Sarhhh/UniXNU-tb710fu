@@ -39,6 +39,7 @@ final class TBPenAssistModel: ObservableObject {
     @Published private(set) var paperFailed = false
     private var enabled = false
     private var suspended = true
+    private var systemSleeping = false
     private var changing = false
     private var retry: Task<Void, Never>?
     private var delay = 1
@@ -68,10 +69,21 @@ final class TBPenAssistModel: ObservableObject {
         refresh()
     }
 
+    // The driver can close its tap on WillSleep before the desktop receives
+    // a lock or a display notification. Its completion must not start a retry.
+    func systemSleepChanged(_ sleeping: Bool) {
+        guard sleeping != systemSleeping else { return }
+        systemSleeping = sleeping
+        delay = 1
+        refresh()
+    }
+
+    private var canRun: Bool { enabled && !suspended && !systemSleeping }
+
     // An authorization change, HID service publication or wake can arrive
     // after the switch notification. One pending retry, none when paused.
     private func retryLater() {
-        guard enabled, !suspended, retry == nil, !session.running else { return }
+        guard canRun, retry == nil, !session.running else { return }
         let seconds = delay
         delay = min(15, delay * 2)
         retry = Task { @MainActor [weak self] in
@@ -88,7 +100,7 @@ final class TBPenAssistModel: ObservableObject {
         defer { changing = false }
         retry?.cancel()
         retry = nil
-        if !enabled || suspended {
+        if !canRun {
             if enabled { session.pause() } else { session.stop() }
             return
         }

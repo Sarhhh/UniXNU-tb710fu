@@ -293,6 +293,9 @@ final class OPDMultiTouchKeyView: NSView {
         didSet { stateMachine.config.enableAutoCapitalize = enableAutoCapitalize }
     }
     var keySoundEnabled: Bool = true { didSet { soundEngine.enabled = keySoundEnabled } }
+    func beforeOpeningKeyAudio(_ action: @escaping @Sendable () -> Void) {
+        soundEngine.beforeOpening = action
+    }
     var currentLayer: OPDKeyboardLayer = .letters {
         didSet {
             if oldValue != currentLayer {
@@ -598,7 +601,11 @@ final class OPDMultiTouchKeyView: NSView {
     // the next 1.5 s heartbeat into a fresh key press on another device.
     var inputSuspended = false {
         didSet {
-            if inputSuspended && !oldValue { resetAllInputState(sendClear: false) }
+            guard inputSuspended != oldValue else { return }
+            // Display sleep and HID loss do not necessarily hide the panel.
+            // Release the speaker now, before resetting the held contacts.
+            soundEngine.setInputSuspended(inputSuspended)
+            if inputSuspended { resetAllInputState(sendClear: false) }
         }
     }
 
