@@ -4,7 +4,7 @@ Clean-room [UniXNU](https://github.com/UniXNU/UniXNU) port bringing native **mac
 
 > **Status**: [`STATUS.md`](STATUS.md) · **Build & Flash Skill (中文)**: [`docs/skills/tb710fu-build-flash/SKILL.md`](docs/skills/tb710fu-build-flash/SKILL.md) · **Sponsor**: [赞赏码](assets/sponsor/reward-qrcode.png) · [说明](docs/SPONSOR.md)
 >
-> **[OPD 12 使用指南（中文）](docs/OPD_GUIDE.md)** · [每次升级后的手写笔授权](docs/OPD_GUIDE.md#upgrade) · [右上角快捷按钮](docs/OPD_GUIDE.md#panel) · [睡眠与锁屏](docs/OPD_GUIDE.md#sleep)
+> **[OPD 14 使用指南（中文）](docs/OPD_GUIDE.md)** · [每次升级后的手写笔授权](docs/OPD_GUIDE.md#upgrade) · [右上角快捷按钮](docs/OPD_GUIDE.md#panel) · [睡眠与锁屏](docs/OPD_GUIDE.md#sleep) · [自然熄屏与 5 秒快回](docs/OPD_GUIDE.md#idle)
 
 ## Hardware Target
 
