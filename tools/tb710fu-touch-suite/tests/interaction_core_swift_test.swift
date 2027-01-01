@@ -57,6 +57,135 @@ struct InteractionCoreSwiftTest {
         print("PASS: interaction_core_swift_test (9/9 suites: rotation/coords + AX filter + adapt geometry + clamp + double-tap + hit-test + multi-display + pen + lock/focus)")
     }
 
+    private static func testIdleDisplay() {
+        typealias Row = [String: Any]
+        let session: Row = ["kCGSSessionOnConsoleKey": true, "kCGSessionLoginDoneKey": true,
+                            "kCGSSessionUserIDKey": 501, "kCGSSessionAuditIDKey": 100001,
+                            "CGSSessionScreenIsLocked": true]
+        func state(_ fields: String) -> OPDStandbyEdge? {
+            OPDStandbyEdge("v=1 ready=1 setup_err=0 entries=0 restores=0 powered=0 " + fields)
+        }
+        let dark = state("off=1 edges=3")
+        let lit = state("off=0 edges=4")
+        func idle(_ users: [Row]?, _ board: OPDStandbyEdge?, grace: Bool? = true,
+                  enabled: Bool = true) -> OPDIdleDisplay? {
+            OPDIdleDisplay(board: board, users: users, uid: 501, now: 100,
+                           immediate: grace, enabled: enabled)
+        }
+        let hold = idle([session], dark)!
+        check(hold.parkWord(27) == (3 << 32 | 27), "bind all OFF generation bits")
+        let desktop = session.merging(["CGSSessionScreenIsLocked": false]) { _,b in b }
+        func quick(_ row: Row, _ elapsed: Double, allow: Bool = true) -> OPDIdleReturn? {
+            OPDIdleReturn(uid: 501, session: row, board: lit, now: 10, timeout: 120,
+                          inactive: elapsed, allowed: allow, ticket: 27)
+        }
+        check(quick(session,111) == nil && quick(desktop,111,allow:false) == nil &&
+              quick(desktop,100) == nil && quick(desktop,114) == nil,
+              "locked, prevented, premature and delayed idle notices")
+        let preview = quick(desktop,111.065)!
+        let earlyOff = state("off=1 edges=5")
+        check(preview.word(off:true) == (4 << 32 | 55) && preview.word(off:false) == (5 << 32 | 54) &&
+              preview.claimWord == (5 << 32 | 0x8000001b),
+              "start and cancel pin successive edges")
+        check(preview.owns(earlyOff,desktop) && !preview.owns(lit,desktop) &&
+              !preview.owns(earlyOff,session) && !preview.owns(dark,desktop) &&
+              !preview.owns(earlyOff,desktop.merging(["kCGSSessionAuditIDKey": 88]) { _,b in b }),
+              "power key, real lock, repeated darkness or owner change veto the queued switch")
+        check(preview.ready(now:15.35,timeout:120,inactive:116.417,allowed:true) &&
+              !preview.ready(now:14,timeout:120,inactive:115,allowed:true) &&
+              !preview.ready(now:15,timeout:600,inactive:116,allowed:true) &&
+              !preview.ready(now:15,timeout:120,inactive:0,allowed:true) &&
+              !preview.ready(now:15,timeout:120,inactive:116,allowed:false) &&
+              !preview.ready(now:16,timeout:120,inactive:117,allowed:true),
+              "one deadline with power source, recent input, media and late delivery vetoes")
+        print("PASS quick return: 111.065/116.417 s, owner, power race, native lock and display assertions")
+        let old = desktop.merging(["kCGSSessionOnConsoleKey": false]) { _,b in b }
+        let login: Row = ["kCGSSessionOnConsoleKey": true, "kCGSessionLoginDoneKey": false,
+                          "kCGSSessionUserIDKey": 0, "kCGSSessionAuditIDKey": 100209]
+        let seats = [old, login]
+        var handoff = OPDIdleLoginCheck(preview, start: 15)
+        func step(_ ms: Int, _ rows: [Row]?, _ board: OPDStandbyEdge? = earlyOff,
+                  phase: Int32 = 1) -> OPDIdleLoginCheck.Decision {
+            handoff.observe(now: 15 + Double(ms)/1000, current: board, phase: phase, lockedUsers: rows)
+        }
+        check(step(2500, nil) == .wait && step(2749, seats) == .wait &&
+              step(2849, seats) == .wait && step(2949, seats) == .confirm,
+              "stable login before 4500 ms even when the GUI returns at 4858 ms")
+        for users in [nil, [old], [desktop,login], [old,login,login],
+                      [old.merging(["kCGSSessionAuditIDKey": 44]) { _,b in b },login]] as [[Row]?] {
+            handoff = OPDIdleLoginCheck(preview, start: 15)
+            check(step(2700,seats) == .wait && step(2900,users) == .wait &&
+                  step(3100,seats) == .wait, "unstable or mismatched ownership breaks the sample pair")
+        }
+        let other = login.merging(["kCGSSessionAuditIDKey": 100210]) { _,b in b }
+        check(step(3300,[old,other]) == .stop && step(3300,seats,lit) == .stop &&
+              step(3300,seats,dark) == .stop && step(3300,seats,phase:2) == .stop &&
+              step(3300,seats,phase:0) == .stop && step(4858,seats) == .stop,
+              "no acknowledgement on turnover, wake, new darkness, cancellation or timeout")
+        print("PASS dark login: delayed GUI, stable console, changed owner and wake races")
+        for users in [nil, [], [session,session], [[:]], [session.merging(["kCGSSessionUserIDKey": 502]) { _,b in b }],
+                      [session.merging(["kCGSSessionAuditIDKey": 0]) { _,b in b }],
+                      [session.merging(["CGSSessionScreenIsLocked": false]) { _,b in b }]] as [[Row]?] {
+            check(idle(users, dark) == nil, "only a single fully identified locked owner")
+        }
+        check(idle([session], nil) == nil && idle([session], lit) == nil &&
+              idle([session], state("off=1")) == nil && idle([session], state("off=1 edges=1 edges=3")) == nil,
+              "OFF and its unique edge are required")
+        check(idle([session], dark, grace: nil) == nil && idle([session], dark, grace: false) == nil &&
+              idle([session], dark, enabled: false) == nil, "respect unknown, grace and disabled OPD")
+        check(idle([session], state("off=1 edges=5")) != hold &&
+              idle([session.merging(["kCGSSessionAuditIDKey": 100002]) { _,b in b }], dark) != hold,
+              "different parked panel or new login cannot renew old lease")
+
+        // Match the pl582 driver: repeated ARM does not extend its 45 s
+        // deadline. It consumes one arm on logical ON and covers for 4.5 s.
+        var stateNow: Int32 = 0
+        var now: TimeInterval = 0, deadline: TimeInterval = 0
+        var board = dark
+        var writes: [OPDLockPresentation.Command] = []
+        func send(_ command: OPDLockPresentation.Command) -> Bool {
+            writes.append(command)
+            switch command {
+            case .release: stateNow = 0
+            case .arm:
+                if stateNow == 0 { stateNow = 1; deadline = now + 45 }
+            case .cover, .loginReady: check(false, "legacy idle path must not send a new cover or acknowledgement")
+            }
+            return true
+        }
+        func reserve(_ renew: Bool) -> OPDIdleDisplay.Result {
+            hold.reserve(renewing: renew, current: { board }, phase: { stateNow }, send: send)
+        }
+        for duration: TimeInterval in [10, 45, 62, 287, 1814, 7200] {
+            stateNow = 0; now = 0; board = dark; writes = []
+            check(reserve(false) == .armed, "arm on locked panel OFF")
+            while now + OPDIdleDisplay.refreshAfter < duration {
+                now += OPDIdleDisplay.refreshAfter
+                check(now < deadline && reserve(true) == .armed, "refresh before expiration")
+            }
+            check(duration < deadline && stateNow == 1, "one pending arm throughout display sleep")
+            stateNow = 2
+            let count = writes.count
+            check(reserve(true) == .covered && writes.count == count, "ON wins just before renewal")
+            board = lit
+            check(reserve(true) == .changed && writes.count == count, "never renew a lit display")
+        }
+        stateNow = 0; board = dark; writes = []
+        let raced = hold.reserve(renewing: false, current: { board }, phase: { stateNow }) { action in
+            board = lit
+            return send(action)
+        }
+        check(raced == .changed && writes == [.arm, .release] && stateNow == 0, "ON before ARM leaves no orphan")
+        board = dark; stateNow = 1; writes = []
+        check(reserve(false) == .failed && writes.isEmpty, "never replace a foreign arm")
+        check(hold.reserve(renewing: true, current: { board }, phase: { stateNow },
+              send: { action in writes.append(action); return false }) == .failed && writes == [.release],
+              "failed release cannot renew")
+        stateNow = 0; writes = []
+        check(reserve(true) == .armed && writes == [.arm], "late callback re-arms only the same OFF edge")
+        print("PASS idle display: 10/45/62/287/1814/7200 s, console, grace, stale and racing wake")
+    }
+
     private static func testPanelSleep() {
         typealias Row = [String: Any]
         func seat(_ uid: Int, _ audit: Int, _ on: Bool, _ done: Bool) -> Row {
@@ -266,6 +395,7 @@ struct InteractionCoreSwiftTest {
 
         testBoardWake()
         testPanelSleep()
+        testIdleDisplay()
 
         var display = OPDLockPresentation(ticket: 0x1fffffff)
         check(display.word(.arm) == Int32.max - 2 && display.word(.cover) == Int32.max - 1 &&

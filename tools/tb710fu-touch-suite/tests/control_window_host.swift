@@ -296,6 +296,7 @@ struct ControlWindowHost {
     @MainActor static func main() {
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
+        OPDUnlockDaemonClient.verifyIdleObserver()
         checkSecureWatch()
         checkPen()
         let store = TouchControlStore()
