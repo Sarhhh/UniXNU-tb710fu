@@ -45,6 +45,13 @@ IOLock *ensure_bl_lock() { return &lockWord; }
 void IOLockLock(IOLock *) { assert(!held); held = true; }
 bool IOLockTryLock(IOLock *) { if (held) return false; held = true; return true; }
 void IOLockUnlock(IOLock *) { assert(held); held = false; }
+void unlockDisplayTransition(IOLock *lock) { IOLockUnlock(lock); }
+bool allowIdleBlankLocked(bool, uint64_t, int) { assert(false); return false; }
+void startIdleBlankLocked(uint64_t, int) { assert(false); }
+void endIdleBlank() { assert(held); }
+struct { bool transferable; } gIdleBlank;
+bool adoptIdleBlankLocked(uint32_t *) { assert(held); return false; }
+int darkenIdlePanelLocked() { assert(false); return -1; }
 unsigned run_backlight_op(int, unsigned) { assert(held); return fail; }
 void PE_parse_boot_argn(const char *, int *, unsigned) { assert(false); }
 #define BL_LOG(...) ((void)0)
@@ -82,7 +89,7 @@ void thread_wakeup(event_t event) {
 }
 auto *optionalSensors = tb710fu_sensors_panel_changed;
 #define tb710fu_sensors_panel_changed optionalSensors
-""", extract(bl, "static void notifyPanelChange(", 'extern "C" int tb710fu_backlight_panel_get('),
+""", extract(bl, "static void notifyPanelChange(", "namespace {\nstatic void idleBlankTimeout("),
             r"""
 struct tb710fu_nvt_point { uint16_t x, y; };
 struct { int event_buf; } gChip;

@@ -4854,11 +4854,12 @@ void keys_loop(void)
                             pwrSleepDeadlineNs = 0u;
                             wakePromoteRetryNs = 0u;
                             wakePromoteReason = nullptr;
-                            if (!tb710fu_backlight_is_off()) {
+                            // Serialize even an apparently redundant OFF with
+                            // the early blank's in-flight restore.
+                            const bool wasLit = !tb710fu_backlight_is_off();
+                            if (tb710fu_backlight_power(false) && wasLit) {
                                 TB710FU_LOG("cover: closed (GPIO66=0) -> backlight OFF\n");
-                                if (tb710fu_backlight_power(false)) {
-                                    __atomic_add_fetch(&gCoverCloses, 1u, __ATOMIC_RELAXED);
-                                }
+                                __atomic_add_fetch(&gCoverCloses, 1u, __ATOMIC_RELAXED);
                             }
                             if (!__atomic_load_n(&gNoSleepEnabled, __ATOMIC_ACQUIRE) &&
                                 __atomic_load_n(&tb710fu_wake_ready, __ATOMIC_ACQUIRE)) {

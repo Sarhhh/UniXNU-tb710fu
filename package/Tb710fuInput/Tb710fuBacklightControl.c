@@ -49,7 +49,28 @@ static int lock_display_sysctl SYSCTL_HANDLER_ARGS
  * may finish it, including after loginwindow takes the console. */
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_lock_display,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
-    NULL, 0, lock_display_sysctl, "I", "TB710FU lock transition (ticket << 2 | 0 release, 1 next wake, 2 now)");
+    NULL, 0, lock_display_sysctl, "I", "TB710FU lock transition (ticket << 2 | 0 release, 1 next wake, 2 now, 3 early ready)");
+
+/* Opt in only with the full OFF counter observed by the controller. Older
+ * control panels keep using the bounded 32-bit transaction above. */
+static int lock_park_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)oidp;
+    (void)arg1;
+    uint64_t value;
+    if (!req->newptr || req->newlen != sizeof(value) || req->oldptr) return EINVAL;
+    const int err = SYSCTL_IN(req, &value, sizeof(value));
+    if (err) return err;
+    return arg2 ? tb710fu_idle_blank(value, proc_selfpid()) : tb710fu_lock_display_park(value, proc_selfpid());
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_lock_park,
+    CTLTYPE_QUAD | CTLFLAG_WR | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, lock_park_sysctl, "QU", "TB710FU cover one dark display edge (edges << 32 | ticket)");
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_idle_blank,
+    CTLTYPE_QUAD | CTLFLAG_WR | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 1, lock_park_sysctl, "QU", "TB710FU brief idle blank (edges << 32 | ticket << 1 | off)");
 
 static int auto_brightness_sysctl SYSCTL_HANDLER_ARGS
 {

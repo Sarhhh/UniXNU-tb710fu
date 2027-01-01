@@ -211,6 +211,13 @@ void IOLockLock(IOLock *lock) {
     locked = true;
 }
 void IOLockUnlock(IOLock *) { assert(locked); locked = false; }
+void unlockDisplayTransition(IOLock *lock) { IOLockUnlock(lock); }
+bool allowIdleBlankLocked(bool, uint64_t, int) { assert(false); return false; }
+void startIdleBlankLocked(uint64_t, int) { assert(false); }
+void endIdleBlank() { assert(locked); }
+struct { bool transferable; } gIdleBlank;
+bool adoptIdleBlankLocked(uint32_t *) { assert(locked); return false; }
+int darkenIdlePanelLocked() { assert(false); return -1; }
 int run_backlight_op(int op, unsigned) {
     assert(locked && (op != kOpPowerOn || scanout));
     return fail ? -1 : 0;
