@@ -24,6 +24,13 @@ ROOT = Path(__file__).resolve().parents[1]
 # Portable host C/C++ tests: (name, lang, sources, include_dirs, extra_flags)
 HOST_C_CPP_TESTS: list[tuple[str, str, list[str], list[str], list[str]]] = [
     (
+        "tb710fu_dp_ext",
+        "c++",
+        ["tests/tb710fu_dp_ext.cpp"],
+        ["package", "package/Tb710fuOtg"],
+        ["-std=c++17", "-O2", "-UNDEBUG", "-idirafter", "tests/stubs"],
+    ),
+    (
         "tb710fu_audio_session",
         "c++",
         ["tests/tb710fu_audio_session.cpp"],
@@ -78,6 +85,13 @@ HOST_C_CPP_TESTS: list[tuple[str, str, list[str], list[str], list[str]]] = [
         ["tests/tb710fu-touch-pacing.cpp"],
         [],
         ["-std=c++17"],
+    ),
+    (
+        "tb710fu_pen_sleep",
+        "c++",
+        ["tests/tb710fu_pen_sleep.cpp"],
+        [],
+        ["-std=c++17", "-Wall", "-Wextra", "-Werror"],
     ),
     (
         "tb710fu_standby",

@@ -906,6 +906,28 @@ static void connected_menu_scan(void) {
   assert(!nw_wifi_tx(ethernet, 60));
   assert(nw_wifi_menu_scan(NULL, 0) == NW_MENU_CACHED && menu_hold_until);
   transmit();
+  /* A cached pair, no follow-up for 90 s, then another busy refresh.
+   * The first burst must not grant an unrestricted scan to the second. */
+  const u64 abandoned = menu_hold_until;
+  assert(nw_wifi_menu_scan(NULL, 0) == NW_MENU_CACHED && menu_hold_until == abandoned);
+  ticks += 90000;
+  assert(!nw_wifi_tx(ethernet, 60));
+  transmit();
+  assert(nw_wifi_menu_scan_names(&mixed, NULL, 0) == NW_MENU_CACHED && !scan_waiting);
+  const u64 renewed = menu_hold_until;
+  assert(renewed == abandoned + 90000 && bss_snapshot_ms == stamp);
+  ticks += MENU_TX_MAX_HOLD_MS - 1;
+  assert(!nw_wifi_tx(ethernet, 60));
+  assert(nw_wifi_menu_scan(NULL, 0) == NW_MENU_CACHED && menu_hold_until == renewed);
+  ticks++;
+  assert(!nw_wifi_menu_scan(NULL, 0) && scan_waiting && !menu_hold_until);
+  transmit();
+  memzero_explicit(&ui, sizeof(ui));
+  event(NW_CONTROL_SCAN_DONE, NW_CONTROL_DRIVER_FAILED, &done);
+  ticks += MENU_SCAN_INTERVAL_MS;
+  assert(!nw_wifi_tx(ethernet, 60));
+  assert(nw_wifi_menu_scan(NULL, 0) == NW_MENU_CACHED && menu_hold_until);
+  transmit();
   note_attempt(29, 5785, 2, -ENOENT, 3, 0);
   note_attempt(31, 2457, 3, 0, 7, 0);
   assert(status.last5_gen == 29 && status.last5_rc == -ENOENT && status.last5_match == 3);

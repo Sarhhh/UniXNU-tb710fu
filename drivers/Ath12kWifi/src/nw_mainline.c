@@ -620,7 +620,12 @@ static int request_scan(const u8 *ssid, size_t length, const u32 *mhz, size_t co
      * A quiet retry can scan immediately, even before the hard deadline. */
     if (wildcard && bss_count && status.freq_mhz >= 5000 && status.freq_mhz < 5925 &&
         (tx_count || now < menu_tx_until)) {
-      if (!menu_hold_until) menu_hold_until = now + MENU_TX_MAX_HOLD_MS;
+      /* The caller may have accepted the cached response and stopped.
+       * Honor the hard deadline for a retry, but discard that permission
+       * after a full scan interval without a follow-up. TX never extends it. */
+      if (!menu_hold_until ||
+          (now >= menu_hold_until && now - menu_hold_until >= MENU_SCAN_INTERVAL_MS))
+        menu_hold_until = now + MENU_TX_MAX_HOLD_MS;
       if (now < menu_hold_until) {
         lx_shared_spin_unlock(&boundary_lock);
         return NW_MENU_CACHED;

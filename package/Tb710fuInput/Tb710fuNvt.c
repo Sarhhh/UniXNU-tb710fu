@@ -276,15 +276,15 @@ static int nvt_write_le4(struct tb710fu_nvt_chip *chip, uint32_t addr, uint32_t 
     return tb710fu_nvt_write(chip, addr, b, sizeof(b));
 }
 
-int tb710fu_nvt_read_fw_info(struct tb710fu_nvt_chip *chip, uint32_t event_buf,
-                             struct tb710fu_nvt_fw_info *info)
+static int nvt_read_fw_info(struct tb710fu_nvt_chip *chip, uint32_t event_buf,
+                            struct tb710fu_nvt_fw_info *info, unsigned attempts)
 {
     uint8_t b[38];
-    int attempt;
+    unsigned attempt;
 
     if (!chip || !info) return TB710FU_NVT_ERR_PARAM;
     memset(info, 0, sizeof(*info));
-    for (attempt = 0; attempt < 4; ++attempt) {
+    for (attempt = 0; attempt < attempts; ++attempt) {
         int rc = tb710fu_nvt_read(chip, event_buf + TB710FU_NVT_EVENT_FWINFO, b, sizeof(b));
         if (rc != TB710FU_NVT_OK) return rc;
         if ((uint8_t)(b[0] + b[1]) == 0xFFu && b[0] != 0x00u && b[0] != 0xFFu) {
@@ -300,9 +300,52 @@ int tb710fu_nvt_read_fw_info(struct tb710fu_nvt_chip *chip, uint32_t event_buf,
             info->valid = 1;
             return TB710FU_NVT_OK;
         }
-        if (chip->bus && chip->bus->delay_ms) chip->bus->delay_ms(chip->bus->ctx, 5u);
+        if (attempt + 1u < attempts && chip->bus && chip->bus->delay_ms)
+            chip->bus->delay_ms(chip->bus->ctx, 5u);
     }
     return TB710FU_NVT_ERR_FW;
+}
+
+int tb710fu_nvt_read_fw_info(struct tb710fu_nvt_chip *chip, uint32_t event_buf,
+                             struct tb710fu_nvt_fw_info *info)
+{
+    return nvt_read_fw_info(chip, event_buf, info, 4u);
+}
+
+int tb710fu_nvt_wait_rek(struct tb710fu_nvt_chip *chip, uint8_t *state,
+                         struct tb710fu_nvt_fw_info *info, unsigned polls)
+{
+    unsigned i, j;
+    uint32_t page[2];
+    int result = TB710FU_NVT_ERR_TIMEOUT;
+    if (!chip || !chip->bus || !state || !info || !polls) return TB710FU_NVT_ERR_PARAM;
+    page[0] = chip->event_buf;
+    page[1] = page[0] == TB710FU_NVT_EVENT_BUF_E ? TB710FU_NVT_EVENT_BUF : TB710FU_NVT_EVENT_BUF_E;
+    memset(info, 0, sizeof(*info));
+    for (i = 0u; i < polls; ++i) {
+        unsigned busErrors = 0u;
+        result = TB710FU_NVT_ERR_TIMEOUT;
+        if (i && chip->bus->delay_ms) chip->bus->delay_ms(chip->bus->ctx, 10u);
+        for (j = 0u; j < 2u; ++j) {
+            uint8_t value = 0u;
+            int rc = tb710fu_nvt_read(chip, page[j] + TB710FU_NVT_EVENT_RESET_COMP, &value, 1u);
+            if (j == 0u) *state = value;
+            if (rc != TB710FU_NVT_OK) { ++busErrors; result = rc; continue; }
+            if (value < TB710FU_NVT_RESET_STATE_REK || value > TB710FU_NVT_RESET_STATE_MAX)
+                continue;
+            /* Poll both pages on the same 10 ms budget. A stale reply on
+             * one must not cut short the other page's INIT -> REK wait. */
+            rc = nvt_read_fw_info(chip, page[j], info, 1u);
+            if (rc == TB710FU_NVT_OK) {
+                chip->event_buf = page[j];
+                *state = value;
+                return rc;
+            }
+            result = rc;
+        }
+        if (busErrors == 2u) break;
+    }
+    return result;
 }
 
 struct nvt_dl_part {
@@ -390,6 +433,14 @@ static int nvt_parse_dl_partitions(const uint8_t *d, size_t size,
     *out_count = count;
     *out_casc2 = casc2;
     return TB710FU_NVT_OK;
+}
+
+int tb710fu_nvt_validate_download(const uint8_t *image, size_t bytes)
+{
+    struct nvt_dl_part parts[TB710FU_NVT_MAX_PARTITIONS];
+    unsigned count;
+    int casc2;
+    return nvt_parse_dl_partitions(image, bytes, parts, &count, &casc2);
 }
 
 static void nvt_read_dl_crc_diag(struct tb710fu_nvt_chip *chip, struct tb710fu_nvt_dl_diag *diag)
@@ -548,17 +599,37 @@ int tb710fu_nvt_download_firmware(struct tb710fu_nvt_chip *chip, const uint8_t *
     return diag->rc ? diag->rc : TB710FU_NVT_ERR_TIMEOUT;
 }
 
-int tb710fu_nvt_resume_recovery(struct tb710fu_nvt_resume *resume, int count, uint8_t first)
+enum tb710fu_nvt_prefix tb710fu_nvt_prefix_kind(const uint8_t *data, size_t bytes)
 {
-    if (count >= 0) resume->armed = 0;
-    /* ERR_FRAME means the decoder checked all six marker bytes. Read errors
-     * and watchdog frames break the run without completing the wake. */
-    if (!resume->armed || count != TB710FU_NVT_ERR_FRAME || first != 0x77u) {
-        resume->streak = 0u;
+    unsigned i;
+    if (!data || bytes < 6u) return TB710FU_NVT_UNREAD;
+    if (data[0] == 0xfdu || data[0] == 0xfeu) {
+        for (i = 1u; i < 6u; ++i)
+            if (data[i] != 0xfdu && data[i] != 0xfeu) return TB710FU_NVT_OTHER;
+        return TB710FU_NVT_WATCHDOG;
+    }
+    for (i = 1u; i < 6u; ++i)
+        if (data[i] != data[0]) return TB710FU_NVT_OTHER;
+    if (data[0] == 0x77u) return TB710FU_NVT_HANDSHAKE;
+    if (data[0] == 0x00u) return TB710FU_NVT_ZERO;
+    if (data[0] == 0xffu) return TB710FU_NVT_FF;
+    return TB710FU_NVT_OTHER;
+}
+
+int tb710fu_nvt_recovery_due(struct tb710fu_nvt_fault_run *run, enum tb710fu_nvt_prefix kind)
+{
+    if (kind != TB710FU_NVT_HANDSHAKE && kind != TB710FU_NVT_WATCHDOG) {
+        run->streak = run->faults = 0u;
         return 0;
     }
-    if (resume->streak < TB710FU_NVT_WATCHDOG_FRAMES) resume->streak++;
-    return resume->streak == TB710FU_NVT_WATCHDOG_FRAMES;
+    if (kind != run->kind) run->streak = 0u;
+    run->kind = kind;
+    if (run->streak < TB710FU_NVT_WATCHDOG_FRAMES) ++run->streak;
+    /* A controller alternating between handshake and watchdog is still
+     * producing an uninterrupted run of fault packets. */
+    if (run->faults < 2u * TB710FU_NVT_WATCHDOG_FRAMES) ++run->faults;
+    return run->streak == TB710FU_NVT_WATCHDOG_FRAMES ||
+           run->faults == 2u * TB710FU_NVT_WATCHDOG_FRAMES;
 }
 
 int tb710fu_nvt_decode_points(const uint8_t *report, size_t bytes,
@@ -568,17 +639,13 @@ int tb710fu_nvt_decode_points(const uint8_t *report, size_t bytes,
     const size_t stride = 6;
     unsigned seen = 0;
     size_t count = 0;
-    unsigned recovery = 0;
-    unsigned watchdog = 0;
+    enum tb710fu_nvt_prefix prefix;
 
     if (!report || !points || !width || !height || bytes < stride * TB710FU_NVT_MAX_CONTACTS)
         return TB710FU_NVT_ERR_PARAM;
 
-    for (size_t i = 0; i < stride; ++i) {
-        recovery += report[i] == 0x77u;
-        watchdog += report[i] == 0xfdu || report[i] == 0xfeu;
-    }
-    if (recovery == stride || watchdog == stride)
+    prefix = tb710fu_nvt_prefix_kind(report, bytes);
+    if (prefix == TB710FU_NVT_HANDSHAKE || prefix == TB710FU_NVT_WATCHDOG)
         return TB710FU_NVT_ERR_FRAME;
 
     for (size_t i = 0; i < TB710FU_NVT_MAX_CONTACTS && count < capacity; ++i) {

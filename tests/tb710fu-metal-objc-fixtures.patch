@@ -1,0 +1,78 @@
+Subject: [TB710FU tests] Exercise the UBWC anchor lifetime and read-only YCbCr with AIR
+Upstream-Ref: UniXNU/NativeMetal@2ff51c48d99817a3ae586108388e8a3af4cd219b
+
+The external owner keeps the backing alive under 86fd9f7. Drop that
+reference before exercising the existing expiry assertion. Apply this
+only in the temporary Objective-C host fixture. Mark the ARC lifetime
+holder as intentionally unused in the AIR-only path for -Werror. Keep
+all other diagnostics enabled, including unused-but-set-variable.
+80333c59 allows read-only bi-planar conversion when AIR is present.
+The mock still rejects it. Test both paths and keep both write rejections.
+
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -5807,7 +5807,7 @@
+         };
+         IOSurfaceRef ySurf = IOSurfaceCreate((__bridge CFDictionaryRef)yProps);
+         assert(ySurf != nullptr);
+-        const MTLPixelFormat rejectedYcbcrFmts[] = {
++        const MTLPixelFormat biPlanarYcbcrFmts[] = {
+             MTLPixelFormatInvalid,
+             (MTLPixelFormat)500,
+             (MTLPixelFormat)501,
+@@ -5816,13 +5816,20 @@
+             (MTLPixelFormat)504,
+             (MTLPixelFormat)505,
+         };
+-        for (MTLPixelFormat yf : rejectedYcbcrFmts) {
++        for (MTLPixelFormat yf : biPlanarYcbcrFmts) {
+             MTLTextureDescriptor *yDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:yf
+                                                                                              width:yw
+                                                                                             height:yh
+                                                                                          mipmapped:NO];
+             yDesc.usage = MTLTextureUsageShaderRead;
++#if defined(NM_V2_NO_AIR_COMPILER)
+             assert([dev newTextureWithDescriptor:yDesc iosurface:ySurf plane:0] == nil);
++#else
++            @autoreleasepool {
++                id<MTLTexture> rgb = [dev newTextureWithDescriptor:yDesc iosurface:ySurf plane:0];
++                assert(rgb != nil && rgb.width == yw && rgb.height == yh);
++            }
++#endif
+             yDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+             assert([dev newTextureWithDescriptor:yDesc iosurface:ySurf plane:0] == nil);
+             yDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+@@ -8180,7 +8180,7 @@
+         nm_v2_test_reset_dpu_ubwc_mode_cache();
+     }
+
+-    // E. Expired idle publisher root is evicted by _pinReadyUbwcCompanionRootForAnchorId: (never pinned).
++    // E. An idle publisher outlives its TTL only while an external owner retains the anchor.
+     {
+         IOSurfaceRef sExp = makeGlobalSurf();
+         IOSurfaceID sidExp = IOSurfaceGetID(sExp);
+@@ -8205,8 +8205,11 @@
+         }
+         nm_v2_test_force_expire_idle_iosurface_roots(dev);
+         assert(nm_v2_test_pin_ready_ubwc_companion(
++            dev, sidExp, cidExp, NM_FMT_BGRA8_UNORM, 512u, 512u, layExp.pixel_pitch, layExp.total_bo_bytes, NO) == YES);
++        CFRelease(sExp);
++        nm_v2_test_force_expire_idle_iosurface_roots(dev);
++        assert(nm_v2_test_pin_ready_ubwc_companion(
+             dev, sidExp, cidExp, NM_FMT_BGRA8_UNORM, 512u, 512u, layExp.pixel_pitch, layExp.total_bo_bytes, NO) == NO);
+-        CFRelease(sExp);
+     }
+
+     // F. Non-global IOSurfaceGetID == 0 and parallel render encoder replay skip promotion cleanly.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -8374,7 +8374,7 @@
+     built.ok = YES;
+     nm_air_shader_free(&compiled);
+
+-    NMV2ShaderBinarySlab *dupSlab = nil;
++    [[maybe_unused]] NMV2ShaderBinarySlab *dupSlab = nil;
+     NmV2ResourceInfo dupRes{};
+     {
+         std::lock_guard<std::mutex> g(_ycbcrCscPipeMu);

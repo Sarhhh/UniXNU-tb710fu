@@ -49,6 +49,7 @@ echo "==> [2/5] Compiling Native macOS 26/27 Liquid Glass Control Center + Hardw
 control_args=(-parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   -import-objc-header "$SCRIPT_DIR/OPDHidBridge.h" \
   "$SCRIPT_DIR/OPDInteractionCore.swift" \
+  "$SCRIPT_DIR/OPDPanelPower.swift" \
   "$SCRIPT_DIR/OPDRotationWindowAdapter.swift" \
   "$SCRIPT_DIR/TBRotationTransition.swift" \
   "$SCRIPT_DIR/OPDLiquidGlassUI.swift" \
@@ -121,13 +122,15 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
         <string>MacOSX</string>
     </array>
     <key>CFBundleVersion</key>
-    <string>8</string>
+    <string>14</string>
     <key>LSMinimumSystemVersion</key>
     <string>26.0</string>
     <key>LSUIElement</key>
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>用于请求 macOS 显示重启或关机确认窗口。</string>
     <key>NSBluetoothAlwaysUsageDescription</key>
     <string>手动搜索并连接联想手写笔，或在开启电量显示后读取已连接手写笔的电量和充电状态。</string>
 </dict>
@@ -185,7 +188,7 @@ cat > "$APPEX/Contents/Info.plist" <<'PLIST'
         <string>MacOSX</string>
     </array>
     <key>CFBundleVersion</key>
-    <string>8</string>
+    <string>14</string>
     <key>LSMinimumSystemVersion</key>
     <string>26.0</string>
     <key>NSExtension</key>

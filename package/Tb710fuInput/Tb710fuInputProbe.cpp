@@ -36,6 +36,7 @@
 #include <sys/sysctl.h>
 #include "ArmCpuSleep.h"
 #include "Tb710fuStandby.h"
+#include "Tb710fuPenSleep.h"
 #include "Tb710fuTouchPacing.h"
 #include "../Tb710fuPowerPolicy.h"
 #include "Tb710fuPogoTrackpad.h"
@@ -55,7 +56,9 @@ extern "C" void tb710fu_cdc_sleep_suspend(void) __attribute__((weak_import));
 extern "C" void tb710fu_cdc_sleep_resume(void) __attribute__((weak_import));
 extern "C" uint32_t tb710fu_cdc_usb_session(void) __attribute__((weak_import));
 extern "C" void tb710fu_gop_sleep_suspend(void) __attribute__((weak_import));
-extern "C" void tb710fu_gop_sleep_resume(void) __attribute__((weak_import));
+extern "C" bool tb710fu_gop_sleep_resume(void) __attribute__((weak_import));
+extern "C" uint32_t tb710fu_gop_scanout_stops(void) __attribute__((weak_import));
+extern "C" bool tb710fu_gop_retry_on_power(bool *ready) __attribute__((weak_import));
 extern "C" void tb710fu_cpu_sleep_prepare(void) __attribute__((weak_import));
 extern "C" void tb710fu_cpu_sleep_resume(void) __attribute__((weak_import));
 extern "C" void tb710fu_a750_sleep_prepare(void) __attribute__((weak_import));
@@ -77,10 +80,13 @@ extern "C" uint32_t tb710fu_rpmh_irq_update(uintptr_t address, uint32_t mask, ui
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IORegistryEntry.h>
 #include <IOKit/IOService.h>
+#include <IOKit/IOWorkLoop.h>
+#include <libkern/c++/OSArray.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/clock.h>
 #include <mach/mach_time.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
@@ -659,7 +665,14 @@ static void pogo_led_note_send(int ok)
     IOLockUnlock(lock);
 }
 uint32_t gPogoPadEpoch;
-uint32_t gTouchResume;
+Tb710fuTouchResume gTouchResume;
+uint32_t gTouchCancelResume;
+IOLock *gTouchFwLock = nullptr;
+uint32_t gTouchRawContacts;
+struct {
+    uint32_t stops, info, prefix, loads, ok, cause, reset, page, ms, stage, attempt;
+    int rc;
+} gTouchWake;
 
 /* Diagnostic counters for COM5 `input` command */
 volatile uint32_t gTouchFrames = 0u;
@@ -824,6 +837,28 @@ void touch_tlmm_isr(void *)
             __atomic_store_n(&gTouchIrqAttached, 2u, __ATOMIC_RELEASE);
         }
     }
+}
+
+// A dark panel must not poll faster just because the touch IRQ is noisy.
+// Watch only display/configuration edges. Capture before processing the
+// frame, then recheck after enqueue to cover a relight during pen teardown.
+uint32_t gDarkTouchEvent = 0;
+
+static bool touch_dark_gesture_valid(uint32_t ticket)
+{
+    return __atomic_load_n(&gDtwEnabled, __ATOMIC_ACQUIRE) &&
+           tb710fu_cover_is_closed() != 1 && tb710fu_backlight_is_off() &&
+           __atomic_load_n(&gDarkTouchEvent, __ATOMIC_ACQUIRE) == ticket;
+}
+
+void touch_wait_dark(unsigned timeoutMs, uint32_t ticket)
+{
+    if (assert_wait_timeout(event_t(&gDarkTouchEvent), THREAD_UNINT, timeoutMs,
+                            NSEC_PER_MSEC) != THREAD_WAITING) return;
+    if (__atomic_load_n(&gDarkTouchEvent, __ATOMIC_ACQUIRE) != ticket || !tb710fu_backlight_is_off())
+        clear_wait(current_thread(), THREAD_AWAKENED);
+    else
+        (void)thread_block(THREAD_CONTINUE_NULL);
 }
 
 void touch_wait_next_frame(unsigned timeoutMs, uint32_t seenGen)
@@ -3361,6 +3396,82 @@ void touch_dispatch_frame(const struct tb710fu_track_point *points, int clampedC
     apply_gesture_output(frame.gesture, start);
 }
 
+enum class TouchRepair : uint32_t { AfterScanout = 1, MissingInfo, Handshake, Watchdog, Retry };
+
+static bool touchCycleLit(uint32_t ticket)
+{
+    return !__atomic_load_n(&gStop, __ATOMIC_ACQUIRE) && !tb710fu_backlight_is_off() &&
+           gTouchResume.ticket() == ticket;
+}
+
+// Only the touch worker issues SPI commands. The blocking WillSleep callback
+// invalidates its ticket and drains the bus before DCS off. Check ownership
+// inside the guard and release it before any HID or power-management call.
+struct TouchBusGuard {
+    TouchBusGuard() { if (gTouchFwLock) IOLockLock(gTouchFwLock); }
+    ~TouchBusGuard() { if (gTouchFwLock) IOLockUnlock(gTouchFwLock); }
+    TouchBusGuard(const TouchBusGuard &) = delete;
+    TouchBusGuard &operator=(const TouchBusGuard &) = delete;
+};
+
+static bool readTouchPacket(uint32_t ticket, uint8_t *report, size_t length)
+{
+    TouchBusGuard guard;
+    if (gTouchResume.ticket() != ticket) return false;
+    if (tb710fu_nvt_read(&gChip, gChip.event_buf, report, length) == TB710FU_NVT_OK) return true;
+    if (!gUseGpioSpi) (void)tb710fu_geni_recover(&gGeni);
+    return false;
+}
+
+static void recordTouchStartup(int rc, uint8_t reset, const tb710fu_nvt_fw_info &info)
+{
+    if (rc == TB710FU_NVT_OK) {
+        __atomic_store_n(&gTouchFwVer, (uint32_t)info.fw_ver, __ATOMIC_RELAXED);
+        __atomic_store_n(&gPenDirty, 1u, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&gTouchWake.ok, 1u, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&gTouchWake.page, gChip.event_buf, __ATOMIC_RELAXED);
+    __atomic_store_n(&gTouchWake.reset, uint32_t(reset), __ATOMIC_RELAXED);
+    __atomic_store_n(&gTouchWake.rc, rc, __ATOMIC_RELEASE);
+}
+
+static int reloadTouchFirmware(TouchRepair cause, bool &released)
+{
+    const uint64_t start = now_ns();
+    const bool hasFw = gTouchFw && gTouchFwBytes;
+    __atomic_add_fetch(&gTouchWake.loads, 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&gTouchWake.cause, uint32_t(cause), __ATOMIC_RELAXED);
+    if (!gUseGpioSpi) (void)tb710fu_geni_recover(&gGeni);
+    struct tb710fu_nvt_dl_diag diag{};
+    struct tb710fu_nvt_fw_info info{};
+    uint8_t reset = 0;
+    int rc;
+    if (hasFw) {
+        rc = tb710fu_nvt_download_firmware(&gChip, gTouchFw, gTouchFwBytes, &diag);
+        // Stage 8 selects the event page at INIT. Allow the baseline to
+        // start before the first support command or touch report.
+        released = rc == TB710FU_NVT_OK || diag.stage == 8u;
+    } else {
+        // Existing fallback for an explicit fault without an addon image.
+        rc = tb710fu_nvt_bootloader_reset(&gChip);
+        if (rc == TB710FU_NVT_OK) {
+            rc = tb710fu_nvt_write_byte(&gChip, TB710FU_NVT_BOOT_RDY, 1u);
+            IOSleep(35);
+        }
+        released = rc == TB710FU_NVT_OK;
+    }
+    if (rc == TB710FU_NVT_OK) rc = tb710fu_nvt_wait_rek(&gChip, &reset, &info, 51u);
+    __atomic_store_n(&gTouchWake.stage, uint32_t(diag.stage), __ATOMIC_RELAXED);
+    __atomic_store_n(&gTouchWake.attempt, uint32_t(diag.attempt), __ATOMIC_RELAXED);
+    __atomic_store_n(&gTouchWake.ms, uint32_t((now_ns() - start) / 1000000ull), __ATOMIC_RELAXED);
+    recordTouchStartup(rc, reset, info);
+    TB710FU_LOG("touch: %s fw reload rc=%d ok=%d has_fw=%u stage=%u buf=0x%06x rst=%02x\n",
+                cause == TouchRepair::AfterScanout ? "scanout" : cause == TouchRepair::MissingInfo ? "resume" :
+                cause == TouchRepair::Handshake ? "0x77" : cause == TouchRepair::Watchdog ? "watchdog" : "retry",
+                rc, rc == TB710FU_NVT_OK, hasFw ? 1u : 0u, diag.stage, gChip.event_buf, reset);
+    return rc;
+}
+
 void touch_loop(void)
 {
     unsigned frames = 0u;
@@ -3370,8 +3481,10 @@ void touch_loop(void)
     uint8_t reportBuf[TB710FU_NVT_POINT_REPORT_BYTES];
     uint64_t warmPollTicks = 0, lastContact = 0;
     uint64_t recoveryCooldownTicks = 0, lastRecoveryMach = 0;
-    unsigned watchdogStreak = 0u;
-    unsigned streak77 = 0u;
+    tb710fu_nvt_fault_run faults{};
+    uint32_t handledStops = 0u;
+    bool fwBlocked = false, fwReleased = false, retryWake = false;
+    uint32_t dtwCycle = 0;
     bool dtwDown = false;
     uint64_t dtwDownNs = 0u;
     uint16_t dtwDownX = 0u, dtwDownY = 0u;
@@ -3382,85 +3495,98 @@ void touch_loop(void)
     nanoseconds_to_absolutetime(2000000000ull, &recoveryCooldownTicks);
 
     auto &penCmd = gPenCommand;
-    tb710fu_nvt_resume resume{};
     bool hadFingers = false;
     uint64_t penLastNs = 0, penDetectNs = 0;
-    auto pollSleep = [&](unsigned ms, const uint32_t *wakeGen = nullptr) {
+    uint32_t darkTicket = 0;
+    bool displayOff = false;
+    auto pollSleep = [&](unsigned ms, const uint32_t *wakeGen = nullptr, bool justBlanked = false) {
         const uint64_t activeNs = gPenActive && !gPenReleasePending ? penLastNs : 0;
         if (activeNs || penCmd.pending)
             ms = tb710fu_nvt_pen_wait_ms(&penCmd, activeNs, now_ns(), ms);
         if (penDetectNs) ms = tb710fu_nvt_pen_acquire_ms(penDetectNs, now_ns(), ms);
         if (!ms) return;
         if (wakeGen) touch_wait_next_frame(ms, *wakeGen);
+        else if (displayOff || justBlanked) touch_wait_dark(ms, darkTicket);
         else IOSleep(ms);
     };
     tb_touch::PenPalmGuard palm = {};
-    auto recoverTouchController = [&](const char *reason) -> bool {
+    auto endTouchSession = [&] {
         pen_leave();
         penLastNs = 0;
         palm = {};
         penDetectNs = 0;
-        penCmd = {};
         gPenMotion.pressed_ns = 0;
-        gPenPairActiveUntilNs = 0;
         hadFingers = false;
-        resume.streak = 0u;
-        watchdogStreak = 0u;
-        streak77 = 0u;
-        publish_pen_command(-1, 0, TB710FU_NVT_ERR_FW, false);
-        __atomic_store_n(&gPenProAck, -1, __ATOMIC_RELEASE);
-        __atomic_store_n(&gPenLastCmdRc, TB710FU_NVT_ERR_FW, __ATOMIC_RELEASE);
-        __atomic_store_n(&gPenCmdPending, 0u, __ATOMIC_RELEASE);
+        lastContact = 0;
+        faults = {};
         gAbsolute.release(false, pointer_submit);
         if (gTouchHistory.count != 0u) {
             touch_cancel_all();
         }
+        if (gTrackpadButtons.held) trackpad_submit(0, 0, 0, 0, 0);
         if (gBuf) {
             opd2515_touch::resetGestureSession(gBuf->gesture);
             gBuf->routing.reset(false);
-            trackpad_submit(0, 0, 0, 0, 0);
         }
-        if (!gUseGpioSpi) (void)tb710fu_geni_recover(&gGeni);
-        struct tb710fu_nvt_dl_diag diag{};
-        int dlRc = TB710FU_NVT_ERR_FW;
-        if (gTouchFw && gTouchFwBytes > 0u) {
-            dlRc = tb710fu_nvt_download_firmware(&gChip, gTouchFw, gTouchFwBytes, &diag);
-        } else {
-            /* Addon image lacks novatek_nt36532_fw.bin: try soft MCU restart preserving SRAM. */
-            dlRc = tb710fu_nvt_bootloader_reset(&gChip);
-            if (dlRc == TB710FU_NVT_OK) {
-                dlRc = tb710fu_nvt_write_byte(&gChip, TB710FU_NVT_BOOT_RDY, 1u);
-                IOSleep(35);
+    };
+    auto recoverTouchController = [&](uint32_t ticket, TouchRepair cause) -> bool {
+        if (!gTouchFwLock || !touchCycleLit(ticket)) return false;
+        const bool pending = Tb710fuTouchResume::phase(ticket) == Tb710fuTouchResume::Pending;
+        if (!pending) endTouchSession();
+        TouchBusGuard guard;
+        if (!touchCycleLit(ticket) || (pending && !gTouchResume.consume(ticket))) return false;
+        penCmd = {};
+        gPenPairActiveUntilNs = 0;
+        publish_pen_command(-1, 0, TB710FU_NVT_ERR_FW, false);
+        __atomic_store_n(&gPenProAck, -1, __ATOMIC_RELEASE);
+        __atomic_store_n(&gPenLastCmdRc, TB710FU_NVT_ERR_FW, __ATOMIC_RELEASE);
+        __atomic_store_n(&gPenCmdPending, 0u, __ATOMIC_RELEASE);
+        const int rc = reloadTouchFirmware(cause, fwReleased);
+        lastRecoveryMach = mach_absolute_time();
+        fwBlocked = rc != TB710FU_NVT_OK;
+        retryWake = fwBlocked && cause != TouchRepair::Retry;
+        return true; // The transaction ran. Its result is separate from ownership.
+    };
+    while (!gStop) {
+        const uint32_t touchTicket = gTouchResume.ticket();
+        // A dark -> dark transition can skip the entire parked interval.
+        // Do not join taps from opposite sides of a sleep or cancellation.
+        if (dtwCycle != Tb710fuTouchResume::running(touchTicket)) {
+            dtwCycle = Tb710fuTouchResume::running(touchTicket);
+            dtwDown = dtwHaveFirst = false;
+            faults = {};
+            // A pre-sleep ACK deadline cannot govern a dark pending wake.
+            if (penCmd.pending) {
+                penCmd = {};
+                publish_pen_command(-1, 0, TB710FU_NVT_ERR_STATE, false);
+                __atomic_store_n(&gPenCmdPending, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&gPenDirty, 1u, __ATOMIC_RELEASE);
             }
         }
-        struct tb710fu_nvt_fw_info fwInfo{};
-        const uint32_t altBuf = (gChip.event_buf == TB710FU_NVT_EVENT_BUF_E)
-                                    ? TB710FU_NVT_EVENT_BUF
-                                    : TB710FU_NVT_EVENT_BUF_E;
-        bool ok = (dlRc == TB710FU_NVT_OK) &&
-                  (tb710fu_nvt_read_fw_info(&gChip, gChip.event_buf, &fwInfo) == TB710FU_NVT_OK);
-        if (!ok && dlRc == TB710FU_NVT_OK &&
-            tb710fu_nvt_read_fw_info(&gChip, altBuf, &fwInfo) == TB710FU_NVT_OK) {
-            gChip.event_buf = altBuf;
-            ok = true;
+        if (Tb710fuTouchResume::parked(touchTicket)) {
+            // Wait for a successful display resume, including a later key
+            // retry. Register before rechecking to cover a racing completion.
+            if (assert_wait_timeout(event_t(&gTouchResume), THREAD_UNINT, 500, NSEC_PER_MSEC) == THREAD_WAITING) {
+                if (gTouchResume.ticket() != touchTicket) clear_wait(current_thread(), THREAD_AWAKENED);
+                else (void)thread_block(THREAD_CONTINUE_NULL);
+            }
+            continue;
         }
-        if (ok) {
-            __atomic_store_n(&gTouchFwVer, (uint32_t)fwInfo.fw_ver, __ATOMIC_RELAXED);
-            __atomic_store_n(&gPenDirty, 1u, __ATOMIC_RELEASE);
-            resume.armed = 0;
+        const bool touchPending = Tb710fuTouchResume::phase(touchTicket) == Tb710fuTouchResume::Pending;
+        if (!touchPending && !fwBlocked) {
+            TouchBusGuard guard;
+            if (gTouchResume.ticket() != touchTicket) continue;
+            service_pen_pairing();
         }
-        TB710FU_LOG("touch: %s fw reload rc=%d ok=%d has_fw=%u fw=0x%02x buf=0x%06x rst=%02x %02x\n",
-                    reason, dlRc, ok ? 1 : 0, (gTouchFw && gTouchFwBytes > 0u) ? 1u : 0u,
-                    ok ? fwInfo.fw_ver : 0u, gChip.event_buf,
-                    diag.reset_state[0], diag.reset_state[1]);
-        return ok;
-    };
-    bool displayOff = false;
-    while (!gStop) {
-        service_pen_pairing();
         if (gTrackpadButtons.release) gTrackpadButtons.flush(trackpad_release);
         if (gAbsolute.pending) gAbsolute.release(gAbsolute.wait, pointer_submit);
         touch_apply_config();
+        const uint32_t panelTicket = __atomic_load_n(&gDarkTouchEvent, __ATOMIC_ACQUIRE);
+        if (panelTicket != darkTicket) {
+            // Even a fast off/on/off or disable/enable invalidates tap one.
+            dtwDown = dtwHaveFirst = false;
+            darkTicket = panelTicket;
+        }
         if (penDetectNs && !tb710fu_pen_get()) penDetectNs = 0;
         if (gPenReleasePending || (gPenActive && !tb710fu_pen_get())) {
             gPenMotion.pressed_ns = 0;
@@ -3470,12 +3596,13 @@ void touch_loop(void)
             pen_leave();
         }
         if (tb710fu_backlight_is_off()) {
+            __atomic_store_n(&gPenProUntilNs, 0ull, __ATOMIC_RELEASE);
             gPenMotion.pressed_ns = 0;
             pen_leave();
             penLastNs = 0;
             palm = {};
             penDetectNs = 0;
-            resume = {};
+            faults = {};
             hadFingers = false;
             if (!displayOff && gBuf) {
                 opd2515_touch::resetGestureSession(gBuf->gesture);
@@ -3488,20 +3615,24 @@ void touch_loop(void)
                 touch_cancel_all();
             }
             lastContact = 0;
-            if (!__atomic_load_n(&gDtwEnabled, __ATOMIC_RELAXED) ||
-                tb710fu_cover_is_closed() == 1) {
+            if (fwBlocked || !touch_dark_gesture_valid(darkTicket)) {
                 dtwDown = false;
                 dtwHaveFirst = false;
                 pollSleep(gPenReleasePending ? 20 : 500);
                 continue;
             }
             struct tb710fu_nvt_point dtwPts[TB710FU_NVT_MAX_CONTACTS];
-            if (tb710fu_nvt_read(&gChip, gChip.event_buf, reportBuf, sizeof(reportBuf)) !=
-                TB710FU_NVT_OK) {
-                if (!gUseGpioSpi) (void)tb710fu_geni_recover(&gGeni);
+            if (gTouchResume.ticket() != touchTicket) continue;
+            if (!readTouchPacket(touchTicket, reportBuf, sizeof(reportBuf))) {
+                if (gTouchResume.ticket() != touchTicket) continue;
                 dtwDown = false;
                 dtwHaveFirst = false;
                 pollSleep(40);
+                continue;
+            }
+            // A cover or policy edge during the SPI read revokes this sample.
+            if (!touch_dark_gesture_valid(darkTicket)) {
+                dtwDown = dtwHaveFirst = false;
                 continue;
             }
             // A DPR notification is neither a coordinate nor a lift. The
@@ -3514,6 +3645,7 @@ void touch_loop(void)
                                                            TB710FU_PANEL_WIDTH, TB710FU_PANEL_HEIGHT,
                                                            dtwPts, TB710FU_NVT_MAX_CONTACTS);
             const uint64_t tNow = now_ns();
+            if (gTouchResume.ticket() != touchTicket) continue;
             if (dtwCount == 1) {
                 if (!dtwDown) {
                     dtwDown = true;
@@ -3545,14 +3677,17 @@ void touch_loop(void)
                         }
                         if (secondMatch) {
                             dtwHaveFirst = false;
+                            if (!touch_dark_gesture_valid(darkTicket)) continue;
                             gAbsolute.wait = true;
-                            const uint32_t wakes = __atomic_add_fetch(&gDtwWakes, 1u, __ATOMIC_RELAXED);
-                            (void)tb710fu_backlight_power(true);
+                            if (tb710fu_backlight_power(true)) {
+                                const uint32_t wakes = __atomic_add_fetch(&gDtwWakes, 1u, __ATOMIC_RELAXED);
+                                TB710FU_LOG("touch: double-tap wake at (%u,%u) wakes=%u\n",
+                                            (unsigned)dtwDownX, (unsigned)dtwDownY, wakes);
+                            }
+                            // Still let the system recover if a physical LED write failed.
                             if (IOPMrootDomain *root = ::IOService::getPMRootDomain()) {
                                 root->requestUserActive(gKeysDevice, "DoubleTap");
                             }
-                            TB710FU_LOG("touch: double-tap wake at (%u,%u) wakes=%u\n",
-                                        (unsigned)dtwDownX, (unsigned)dtwDownY, wakes);
                         } else {
                             dtwHaveFirst = true;
                             dtwFirstUpNs = tNow;
@@ -3575,62 +3710,99 @@ void touch_loop(void)
         dtwHaveFirst = false;
         const uint32_t irqGenBefore = __atomic_load_n(&gTouchIrqWakeGen, __ATOMIC_ACQUIRE);
         // Leave the wake pending while the panel is dark, including double-tap polling.
-        if (__atomic_exchange_n(&gTouchResume, 0u, __ATOMIC_ACQ_REL)) {
+        if (gTouchResume.ticket() != touchTicket) continue;
+        if (touchPending) {
             // A short sleep may never run the dark branch of this loop.
             // Reset ownership before an old contact ID can be reused.
-            resume = {1, 0u};
-            watchdogStreak = 0u;
-            streak77 = 0u;
-            lastContact = penLastNs = penDetectNs = 0;
-            gPenMotion.pressed_ns = 0;
-            hadFingers = false;
-            palm = {};
-            pen_leave();
-            gAbsolute.release(false, pointer_submit);
-            if (gTouchHistory.count) touch_cancel_all();
-            if (gTrackpadButtons.held) trackpad_submit(0, 0, 0, 0, 0);
-            if (gBuf) {
-                opd2515_touch::resetGestureSession(gBuf->gesture);
-                gBuf->routing.reset(false);
-            }
+            endTouchSession();
             __atomic_store_n(&gPenDirty, 1u, __ATOMIC_RELEASE);
-            // Allow NT36532 TDDI clocks to settle after DCS 0x29 / INTF resume,
-            // then proactively check FW health so silent 0x00/0xFF or watchdog states
-            // recover immediately without depending on 10 consecutive error frames.
+            // Allow NT36532 TDDI clocks to settle after DCS 0x29 / INTF resume.
+            // Static firmware metadata and a command ACK do not prove that
+            // the digitizer is scanning after its timing source was stopped.
             IOSleep(35);
-            if (!tb710fu_backlight_is_off()) {
+            if (!touchCycleLit(touchTicket)) continue;
+            const uint32_t stops = tb710fu_gop_scanout_stops ? tb710fu_gop_scanout_stops() : 0u;
+            const uint32_t altBuf = (gChip.event_buf == TB710FU_NVT_EVENT_BUF_E)
+                                        ? TB710FU_NVT_EVENT_BUF
+                                        : TB710FU_NVT_EVENT_BUF_E;
+            const bool reinit = stops != handledStops && gTouchFw && gTouchFwBytes;
+            bool alive, alternate = false, repair;
+            auto prefix = TB710FU_NVT_UNREAD;
+            {
+                TouchBusGuard guard;
+                if (!touchCycleLit(touchTicket)) continue;
                 struct tb710fu_nvt_fw_info fwCheck{};
-                const uint32_t altBuf = (gChip.event_buf == TB710FU_NVT_EVENT_BUF_E)
-                                            ? TB710FU_NVT_EVENT_BUF
-                                            : TB710FU_NVT_EVENT_BUF_E;
-                bool alive = (tb710fu_nvt_read_fw_info(&gChip, gChip.event_buf, &fwCheck) == TB710FU_NVT_OK);
-                if (!alive && tb710fu_nvt_read_fw_info(&gChip, altBuf, &fwCheck) == TB710FU_NVT_OK) {
-                    gChip.event_buf = altBuf;
-                    alive = true;
-                }
-                if (!alive) {
-                    lastRecoveryMach = mach_absolute_time();
-                    (void)recoverTouchController("resume");
-                    continue;
+                alive = tb710fu_nvt_read_fw_info(&gChip, gChip.event_buf, &fwCheck) == TB710FU_NVT_OK;
+                if (!alive && touchCycleLit(touchTicket))
+                    alternate = tb710fu_nvt_read_fw_info(&gChip, altBuf, &fwCheck) == TB710FU_NVT_OK;
+                if (!touchCycleLit(touchTicket)) continue;
+                // Classify the pre-reset prefix without reporting coordinates.
+                repair = gTouchFwLock && (reinit || fwBlocked || (!alive && !alternate));
+                if (repair) {
+                    uint8_t status[6] = {};
+                    if (tb710fu_nvt_read(&gChip, alternate ? altBuf : gChip.event_buf,
+                                          status, sizeof(status)) == TB710FU_NVT_OK)
+                        prefix = tb710fu_nvt_prefix_kind(status, sizeof(status));
                 }
             }
+            if (repair) {
+                const auto cause = reinit ? TouchRepair::AfterScanout :
+                                   fwBlocked ? TouchRepair::Retry : TouchRepair::MissingInfo;
+                if (recoverTouchController(touchTicket, cause)) {
+                    handledStops = stops;
+                    __atomic_store_n(&gTouchWake.stops, stops, __ATOMIC_RELAXED);
+                    __atomic_store_n(&gTouchWake.info, alive ? 1u : alternate ? 2u : 0u, __ATOMIC_RELAXED);
+                    __atomic_store_n(&gTouchWake.prefix, uint32_t(prefix), __ATOMIC_RELAXED);
+                }
+                continue;
+            }
+            if (!touchCycleLit(touchTicket) || !gTouchResume.consume(touchTicket)) continue;
+            if (alternate) gChip.event_buf = altBuf;
+        }
+        const uint32_t runningTicket = Tb710fuTouchResume::running(touchTicket);
+        if (!touchCycleLit(runningTicket)) continue;
+        if (fwBlocked) {
+            // Partial SRAM can still look like a down. Admit neither contacts
+            // nor pen commands until the new firmware has actually started.
+            const uint64_t now = mach_absolute_time();
+            if (now >= lastRecoveryMach && now - lastRecoveryMach < recoveryCooldownTicks) {
+                pollSleep(gPenReleasePending ? 20 : 100);
+                continue;
+            }
+            if (fwReleased) {
+                TouchBusGuard guard;
+                if (touchCycleLit(runningTicket)) {
+                    if (!gUseGpioSpi) (void)tb710fu_geni_recover(&gGeni);
+                    struct tb710fu_nvt_fw_info info{};
+                    uint8_t reset = 0;
+                    if (tb710fu_nvt_wait_rek(&gChip, &reset, &info, 1u) == TB710FU_NVT_OK) {
+                        recordTouchStartup(TB710FU_NVT_OK, reset, info);
+                        fwBlocked = retryWake = false;
+                    }
+                }
+            }
+            // One delayed re-download. A late startup only needs the check
+            // above. Further writes require a new display resume.
+            if (retryWake) (void)recoverTouchController(runningTicket, TouchRepair::Retry);
+            else if (fwBlocked) pollSleep(gPenReleasePending ? 20 : 500);
+            continue;
         }
         struct tb710fu_nvt_point rawPoints[TB710FU_NVT_MAX_CONTACTS];
         struct tb710fu_track_point points[TB710FU_TRACK_SLOTS];
         int count;
         int i;
 
-        if (tb710fu_nvt_read(&gChip, gChip.event_buf, reportBuf, sizeof(reportBuf)) !=
-            TB710FU_NVT_OK) {
-            resume.streak = 0u;
+        if (!readTouchPacket(runningTicket, reportBuf, sizeof(reportBuf))) {
+            if (!touchCycleLit(runningTicket)) continue;
+            faults = {};
             errors++;
             __atomic_store_n(&gTouchErrors, errors, __ATOMIC_RELAXED);
             if (errors == 1u || (errors % 100u) == 0u)
                 TB710FU_LOG("touch: point report read failed (%u)\n", errors);
-            if (!gUseGpioSpi) (void)tb710fu_geni_recover(&gGeni);
             pollSleep(20);
             continue;
         }
+        if (!touchCycleLit(runningTicket)) continue;
         if (!firstRawLogged) {
             bool allSame = true;
             for (unsigned k = 1u; k < 6u; ++k) {
@@ -3645,9 +3817,7 @@ void touch_loop(void)
         }
         const int modeEvent = tb710fu_nvt_pen_notification(reportBuf, sizeof(reportBuf)) ? reportBuf[2] : -1;
         if (modeEvent >= 0) {
-            // A DPR interrupts a consecutive 0x77 run without completing wake.
-            resume.streak = 0u;
-            watchdogStreak = 0u;
+            faults = {};
             if (!modeEvent) pen_leave();
             // DETECT / ENTER / LEAVE are notifications, never point reports.
             // Skip the entire report as the same-board NT36XXX driver does.
@@ -3667,42 +3837,25 @@ void touch_loop(void)
         count = tb710fu_nvt_decode_points(reportBuf, sizeof(reportBuf),
                                           TB710FU_PANEL_WIDTH, TB710FU_PANEL_HEIGHT,
                                           rawPoints, TB710FU_NVT_MAX_CONTACTS);
-        const bool resumeRecovery = tb710fu_nvt_resume_recovery(&resume, count, reportBuf[0]);
         if (count == TB710FU_NVT_ERR_FRAME) {
-            bool trigger77 = false;
-            if (reportBuf[0] == 0x77u) {
-                if (tb710fu_backlight_is_off()) {
-                    streak77 = 0u;
-                    pollSleep(10);
-                    continue;
-                }
-                if (streak77 < TB710FU_NVT_WATCHDOG_FRAMES) streak77++;
-                trigger77 = resumeRecovery || (streak77 >= TB710FU_NVT_WATCHDOG_FRAMES);
-                if (!trigger77) {
-                    pollSleep(10);
-                    continue;
-                }
-            } else {
-                streak77 = 0u;
+            const auto kind = tb710fu_nvt_prefix_kind(reportBuf, sizeof(reportBuf));
+            if (kind == TB710FU_NVT_WATCHDOG) {
                 errors++;
-                watchdogStreak++;
                 __atomic_store_n(&gTouchErrors, errors, __ATOMIC_RELAXED);
             }
-            if (trigger77 || watchdogStreak >= TB710FU_NVT_WATCHDOG_FRAMES) {
+            if (tb710fu_nvt_recovery_due(&faults, kind)) {
                 const uint64_t now = mach_absolute_time();
                 if (lastRecoveryMach == 0u || now < lastRecoveryMach ||
                     (now - lastRecoveryMach) >= recoveryCooldownTicks) {
-                    lastRecoveryMach = now;
-                    (void)recoverTouchController(trigger77 ? "0x77" : "watchdog");
-                    continue;
+                    if (recoverTouchController(runningTicket, kind == TB710FU_NVT_HANDSHAKE ?
+                                               TouchRepair::Handshake : TouchRepair::Watchdog)) continue;
                 }
             }
-            pollSleep(trigger77 ? 10 : 16);
+            pollSleep(kind == TB710FU_NVT_HANDSHAKE ? 10 : 16);
             continue;
         }
+        faults = {};
         if (count < 0) continue;
-        watchdogStreak = 0u;
-        streak77 = 0u;
 
         /* Do not wake on touch while the panel is off; only the Power button wakes. */
         if (tb710fu_backlight_is_off()) {
@@ -3710,7 +3863,7 @@ void touch_loop(void)
             penLastNs = 0;
             palm = {};
             __atomic_store_n(&gPenDirty, 1u, __ATOMIC_RELEASE);
-            pollSleep(gPenReleasePending ? 20 : 100);
+            pollSleep(gPenReleasePending ? 20 : 100, nullptr, true);
             continue;
         }
         if (!gPenReleasePending && tb710fu_pen_get()) {
@@ -3776,6 +3929,7 @@ void touch_loop(void)
                 __atomic_add_fetch(&gPenInvalid, 1u, __ATOMIC_RELAXED);
             }
         }
+        if (count > 0) __atomic_add_fetch(&gTouchRawContacts, 1u, __ATOMIC_RELAXED);
         palm.update(palm.lastSampleNs ? now_ns() : 0, gPenActive);
         count = (int)palm.filter(rawPoints, (unsigned)count);
         if (count > 0) {
@@ -3825,11 +3979,11 @@ void touch_loop(void)
             lastContact = now;
             waitMs = gPenActive || palm.pendingHandoff ? 2u : 5u;
         } else {
-            // Use IRQ arrival to shorten the wait, not as proof future IRQs
-            // will arrive. Bound the lit fallback after controller reset.
+            // This frame still waits on the touch IRQ. A relight wakes only
+            // the dark wait, so keep the lit bound even if SPI raced a blank.
             const bool ticking = gBuf && opd2515_touch::gestureNeedsTick(gBuf->gesture);
             const bool warm = lastContact && now - lastContact < warmPollTicks;
-            waitMs = ticking || warm ? 8u : (tb710fu_backlight_is_off() ? 250u : 16u);
+            waitMs = ticking || warm ? 8u : 16u;
         }
         if (penDetectNs && now_ns() - penDetectNs >= 16000000ull) penDetectNs = 0;
         pollSleep(waitMs, &irqGenBefore);
@@ -3991,6 +4145,7 @@ void touch_start(void)
     }
 
     if (!gTouchCfgLock) gTouchCfgLock = IOLockAlloc();
+    if (!gTouchFwLock) gTouchFwLock = IOLockAlloc();
     gBuf->requested = {opd2515_touch::defaultGestureConfig(), gTouchActiveMode, gTouchModeSeq};
     gBuf->gesture.cfg = gBuf->requested.cfg;
     gTouchAppliedCfgSeq = __atomic_load_n(&gTouchCfgSeq, __ATOMIC_ACQUIRE);
@@ -4078,6 +4233,8 @@ void touch_start(void)
 // Only the boot CPU runs in the wait. Use the bounded SPMI observer
 // already mapped for keys. No sleeping, logging or HID calls in this path.
 Tb710fuWakeFilter gWakeFilter;
+Tb710fuWakeCycle gWakeCycle; // Owned by the serialized root-domain notifier.
+Tb710fuEntryKey gEntryKey;
 uint32_t gKeyResume;
 uint32_t gWakeByPower;
 uint32_t gWakeByCover;
@@ -4085,6 +4242,46 @@ bool gStandbyCoverClosed;
 uint32_t gStandbyCoverOpenCnt;
 uint32_t gStandbyRequests, gStandbyWill, gStandbyCancelled, gStandbyRestored, gStandbyPowered;
 uint32_t gKeepChanges;
+
+#include "Tb710fuPenSleepPort.h"
+
+Tb710fuPenSleep gPenSleep;
+Tb710fuPenSleepPort gPenPort;
+thread_call_t gPenSleepWork;
+// Only the identified Pro BLE pointer is eligible, and only during
+// sleep entry. Keep the independent SPI pen and pressure path live.
+int gPenSleepEnabled = 1;
+uint32_t gPenSleepChanges;
+
+void applyPenSleep(thread_call_param_t, thread_call_param_t)
+{
+    gPenSleep.apply(gPenPort);
+}
+
+void endPenSleep(Tb710fuPenSleep::End cause, uint64_t token = gPenSleep.token())
+{
+    if (gPenSleep.endIfCurrent(token, cause)) thread_call_enter(gPenSleepWork);
+}
+
+bool canParkPen()
+{
+    return __atomic_load_n(&gKeysReady, __ATOMIC_ACQUIRE) && gPenSleepWork &&
+           !__atomic_load_n(&gStop, __ATOMIC_ACQUIRE) &&
+           tb710fu_pen_sleep_get() && tb710fu_pen_get();
+}
+
+uint64_t beginPenSleep()
+{
+    if (!canParkPen()) return 0;
+    const uint64_t start = now_ns();
+    if (!gPenSleep.begin(start)) return 0;
+    const uint64_t token = start + Tb710fuPenSleep::limitNs;
+    // Handle a concurrent disable/stop that beat publication of the token.
+    if (!canParkPen()) endPenSleep(__atomic_load_n(&gStop, __ATOMIC_ACQUIRE) ? Tb710fuPenSleep::Stopped :
+        (!tb710fu_pen_get() ? Tb710fuPenSleep::PenOff : Tb710fuPenSleep::Disabled), token);
+    else thread_call_enter(gPenSleepWork);
+    return token;
+}
 
 void prepareStandby()
 {
@@ -4146,11 +4343,12 @@ int checkStandbyPower(uint32_t intid)
 void restoreStandby()
 {
     if (tb710fu_lpm_exit_masked) tb710fu_lpm_exit_masked();
-    __atomic_add_fetch(&gStandbyRestored, 1u, __ATOMIC_RELAXED);
+    (void)gEntryKey.finish();
+    gTouchResume.park(true);
+    __atomic_add_fetch(&gStandbyRestored, 1u, __ATOMIC_RELEASE);
     // Consumed by the normal poller before it can submit another HID report.
     __atomic_store_n(&gKeyResume, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&gTorchBoardRestored, true, __ATOMIC_RELEASE);
-    __atomic_store_n(&gTouchResume, 1u, __ATOMIC_RELEASE);
     __atomic_add_fetch(&gPogoPadEpoch, 1u, __ATOMIC_RELEASE);
 }
 
@@ -4190,24 +4388,83 @@ void sleepDrainEnd()
     TB710FU_LOG("drain: %s\n", gSleepDrain.text);
 }
 
+static void reportStandbyResume(bool power, bool cover)
+{
+    sleepDrainEnd();
+    const auto &st = armcpu_sleep_stats;
+    uint64_t hz = 0;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+    const uint64_t asleepMs = hz ? ((st.asleep_ticks * 1000ull) / hz) : 0ull;
+    TB710FU_LOG("resume entries=%u reason=%u intid=%u power=%u cover=%u ticks=%u asleep_ms=%llu spurious=%u masked=%u cpu_off_failures=%u\n",
+                st.entries, st.last_reason, st.last_intid, power ? 1u : 0u, cover ? 1u : 0u,
+                st.ticks, (unsigned long long)asleepMs, st.spurious, st.masked, st.cpu_off_failures);
+}
+
 const armcpu_sleep_board gStandbyBoard = {
     prepareStandby, checkStandbyPower, restoreStandby, nullptr, 0, nullptr, 0
 };
 
+static bool standbyCoverClosed()
+{
+    if (gCoverPin.va) return (tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) == 0u;
+    return __atomic_load_n(&gCoverClosed, __ATOMIC_ACQUIRE) == 1;
+}
+
+static void resumeTouchAfterPanel(uint32_t ticket)
+{
+    if (!gTouchResume.ready(ticket)) return;
+    if (Tb710fuTouchResume::phase(ticket) == Tb710fuTouchResume::Entering)
+        __atomic_add_fetch(&gTouchCancelResume, 1u, __ATOMIC_RELAXED);
+    thread_wakeup(event_t(&gTouchResume));
+}
+
+// Both WillNotSleep and an early HasPoweredOn can end an aborted sleep.
+// Always resume DSI first. Only the original owner or an explicit power
+// press may light the panel when there was no board wake.
+static bool finishStandbyDisplay(bool restored)
+{
+    const bool ready = !tb710fu_gop_sleep_resume || tb710fu_gop_sleep_resume();
+    const bool pressed = gEntryKey.finish();
+    if (ready && gWakeCycle.pending && !restored && !standbyCoverClosed()) {
+        if (pressed) (void)tb710fu_backlight_power(true);
+        else if (gWakeCycle.ownsOff) (void)tb710fu_backlight_unpark(gWakeCycle.offGeneration);
+    }
+    gWakeCycle.finish();
+    return ready;
+}
+
 IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *, vm_size_t)
 {
+    if (message == kIOMessageSystemWillPowerOn || message == kIOMessageSystemHasPoweredOn)
+        endPenSleep(Tb710fuPenSleep::Waking);
     auto *root = ::IOService::getPMRootDomain();
-    const bool power = __atomic_load_n(&gWakeByPower, __ATOMIC_ACQUIRE);
-    const bool cover = __atomic_load_n(&gWakeByCover, __ATOMIC_ACQUIRE);
+    const auto restores = __atomic_load_n(&gStandbyRestored, __ATOMIC_ACQUIRE);
+    const bool restored = gWakeCycle.restored(restores);
+    const bool power = restored && __atomic_load_n(&gWakeByPower, __ATOMIC_ACQUIRE);
+    const bool cover = restored && __atomic_load_n(&gWakeByCover, __ATOMIC_ACQUIRE);
     if (message == kIOMessageSystemWillSleep) {
-        __atomic_add_fetch(&gStandbyWill, 1u, __ATOMIC_RELAXED);
+        // A rapid second sleep can precede the key worker's first poll.
+        // Retire its previous promotion but still release the one-shot timer.
+        if (__atomic_exchange_n(&gKeyResume, 0u, __ATOMIC_ACQ_REL) && tb710fu_lpm_after_wake)
+            tb710fu_lpm_after_wake();
+        gWakeCycle.begin(restores);
+        gEntryKey.begin();
+        __atomic_add_fetch(&gStandbyWill, 1u, __ATOMIC_RELEASE);
         kbd_set_sleeping(true);
         torchPark(false);
+        beginPenSleep();
         // Quiesce in the blocking PM callback, before masked standby entry.
         __atomic_add_fetch(&gPogoPadEpoch, 1u, __ATOMIC_RELEASE);
         tb710fu_pen_pairing_set(0);
         tb710fu_pen_dock_suspend(1);
-        (void)tb710fu_backlight_power(false);
+        gTouchResume.park(false);
+        // Drain in-flight SPI, including a download. Never wait in the
+        // masked board restore callback.
+        if (gTouchFwLock) {
+            IOLockLock(gTouchFwLock);
+            IOLockUnlock(gTouchFwLock);
+        }
+        if (tb710fu_backlight_park(&gWakeCycle.offGeneration)) gWakeCycle.ownsOff = true;
         sleepDrainBegin();
         if (tb710fu_gop_sleep_suspend) tb710fu_gop_sleep_suspend();
         {
@@ -4228,16 +4485,18 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
     } else if (message == kIOMessageSystemWillNotSleep) {
         __atomic_store_n(&gSleepDrain.pending, 0u, __ATOMIC_RELEASE);
         __atomic_add_fetch(&gStandbyCancelled, 1u, __ATOMIC_RELAXED);
+        endPenSleep(Tb710fuPenSleep::Cancelled);
         kbd_set_sleeping(false);
         torchResume();
         __atomic_add_fetch(&gPogoPadEpoch, 1u, __ATOMIC_RELEASE);
         tb710fu_pen_dock_suspend(0);
         if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
-        if (tb710fu_gop_sleep_resume) tb710fu_gop_sleep_resume();
+        const uint32_t touchTicket = gTouchResume.ticket();
+        if (finishStandbyDisplay(restored)) resumeTouchAfterPanel(touchTicket);
         if (tb710fu_a750_sleep_resume) tb710fu_a750_sleep_resume();
         if (tb710fu_audio_sleep_resume) tb710fu_audio_sleep_resume();
         if (tb710fu_cpu_sleep_resume) tb710fu_cpu_sleep_resume();
-    } else if (message == kIOMessageSystemWillPowerOn && root) {
+    } else if (message == kIOMessageSystemWillPowerOn && restored && root) {
         const char *why = cover ? "TB710FU hall cover"
                                 : (power ? "TB710FU power key" : "TB710FU standby wake");
         root->claimSystemWakeEvent(root, 1u, why);
@@ -4247,26 +4506,24 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         torchResume();
         tb710fu_pen_dock_suspend(0);
         if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
-        if (tb710fu_gop_sleep_resume) tb710fu_gop_sleep_resume();
+        const uint32_t touchTicket = gTouchResume.ticket();
+        const bool ready = finishStandbyDisplay(restored);
         __atomic_store_n(&gPogoLedResyncPending, 1u, __ATOMIC_RELEASE);
         if (tb710fu_a750_sleep_resume) tb710fu_a750_sleep_resume();
         if (tb710fu_audio_sleep_resume) tb710fu_audio_sleep_resume();
         if (tb710fu_cpu_sleep_resume) tb710fu_cpu_sleep_resume();
-        sleepDrainEnd();
-        const auto &st = armcpu_sleep_stats;
-        uint64_t hz = 0;
-        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
-        const uint64_t asleepMs = hz ? ((st.asleep_ticks * 1000ull) / hz) : 0ull;
-        TB710FU_LOG("resume entries=%u reason=%u intid=%u power=%u cover=%u ticks=%u asleep_ms=%llu spurious=%u masked=%u cpu_off_failures=%u\n",
-                    st.entries, st.last_reason, st.last_intid, power ? 1u : 0u, cover ? 1u : 0u,
-                    st.ticks, (unsigned long long)asleepMs, st.spurious, st.masked,
-                    st.cpu_off_failures);
-        const bool coverClosedNow = (gCoverPin.va != 0u) &&
-                                    ((tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) == 0u);
-        if ((power || cover || st.last_reason == ArmcpuWakeSource) && !coverClosedNow && root) {
-            (void)tb710fu_backlight_power(true);
-            root->requestUserActive(gKeysDevice, cover ? "HallCover" : "PowerButton");
+        // A cancelled transition can send both power-on messages without
+        // ever entering ArmCpu. Its reason and elapsed ticks are stale.
+        if (!restored) {
+            __atomic_store_n(&gSleepDrain.pending, 0u, __ATOMIC_RELEASE);
+        } else {
+            reportStandbyResume(power, cover);
+            if ((power || cover || armcpu_sleep_stats.last_reason == ArmcpuWakeSource) && !standbyCoverClosed() && root) {
+                if (ready) (void)tb710fu_backlight_power(true);
+                root->requestUserActive(gKeysDevice, cover ? "HallCover" : "PowerButton");
+            }
         }
+        if (ready) resumeTouchAfterPanel(touchTicket);
     }
     return kIOReturnSuccess;
 }
@@ -4315,6 +4572,19 @@ void registerStandby()
         TB710FU_LOG("standby unavailable (interest failed), retaining sleep-disabled\n");
         return;
     }
+    // Allocate once, before the key poller is marked ready. No registry scans,
+    // HID arbitration or thread-call allocation in the PM callback.
+    auto *client = new IOService;
+    if (client && client->init()) {
+        client->setName("TB710FU Pen Sleep");
+        gPenPort.client = client;
+        gPenSleepWork = thread_call_allocate_with_options(applyPenSleep, nullptr,
+            THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+    }
+    if (!gPenSleepWork && client) {
+        client->release();
+        gPenPort.client = nullptr;
+    }
     __atomic_store_n(&gStandbyFail, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&tb710fu_wake_ready, 1u, __ATOMIC_RELEASE);
     if (tb710fu_lpm_init_boot) tb710fu_lpm_init_boot();
@@ -4360,6 +4630,7 @@ void keys_loop(void)
     const char *wakePromoteReason = nullptr;
     bool pwrSwallowed = false;
     bool releasingWake = false;
+    uint32_t lastSleepNotice = __atomic_load_n(&gStandbyWill, __ATOMIC_ACQUIRE);
     uint64_t holdUntilNs = 0;
 
     static uint64_t nextRtcAnchorNs = 0u;
@@ -4373,28 +4644,40 @@ void keys_loop(void)
             rtc_update_anchor();
         }
 
+        // A cancelled transition never sets gKeyResume. Retire the old
+        // short-press fallback before it can blank a newly restored panel.
+        const uint32_t notice = __atomic_load_n(&gStandbyWill, __ATOMIC_ACQUIRE);
+        if (lastSleepNotice != notice) {
+            lastSleepNotice = notice;
+            pwrSleepDeadlineNs = sysSleepDeadlineNs = pwrDownNs = holdUntilNs = 0;
+            wakePromoteRetryNs = 0;
+            wakePromoteReason = nullptr;
+            if (prevStable & TB710FU_KEY_SAMPLE_POWER) pwrSwallowed = true;
+        }
         if (__atomic_exchange_n(&gKeyResume, 0u, __ATOMIC_ACQ_REL)) {
+            endPenSleep(Tb710fuPenSleep::Waking); // Dark wake can lack HasPoweredOn.
             const bool power = __atomic_load_n(&gWakeByPower, __ATOMIC_ACQUIRE) != 0u;
             const bool cover = __atomic_load_n(&gWakeByCover, __ATOMIC_ACQUIRE) != 0u;
             const auto &st = armcpu_sleep_stats;
-            const bool coverClosedNow = (gCoverPin.va != 0u) &&
-                                        ((tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) == 0u);
-            if (tb710fu_gop_sleep_resume) tb710fu_gop_sleep_resume();
+            const uint32_t touchTicket = gTouchResume.ticket();
+            const bool ready = !tb710fu_gop_sleep_resume || tb710fu_gop_sleep_resume();
             if ((power || cover || st.last_reason == ArmcpuWakeSource ||
                  st.last_reason == ArmcpuWakeTimer || st.last_reason == ArmcpuWakePowerdown) &&
-                !coverClosedNow) {
+                !standbyCoverClosed()) {
                 const char *reason = cover ? "HallCover" : (power ? "PowerButton" : "DeepWake");
-                TB710FU_LOG("standby: resume wake (%s, reason=%u) -> UserActive + backlight ON\n",
-                            reason, st.last_reason);
+                TB710FU_LOG("standby: resume wake (%s, reason=%u) -> UserActive panel_ready=%u\n",
+                            reason, st.last_reason, ready ? 1u : 0u);
                 if (auto *root = ::IOService::getPMRootDomain()) {
                     root->requestUserActive(gKeysDevice, reason);
                 }
-                (void)tb710fu_backlight_power(true);
+                if (ready) (void)tb710fu_backlight_power(true);
                 if (cover) __atomic_add_fetch(&gCoverOpens, 1u, __ATOMIC_RELAXED);
                 else __atomic_add_fetch(&gKeyWakes, 1u, __ATOMIC_RELAXED);
-                wakePromoteReason = reason;
-                wakePromoteRetryNs = now + 200000000ull;
+                wakePromoteReason = ready ? reason : nullptr;
+                wakePromoteRetryNs = ready ? now + 200000000ull : 0u;
             }
+            if (ready && Tb710fuTouchResume::phase(touchTicket) == Tb710fuTouchResume::Restored)
+                resumeTouchAfterPanel(touchTicket);
             kbd_set_sleeping(false);
             tb710fu_pen_dock_suspend(0);
             if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
@@ -4416,13 +4699,14 @@ void keys_loop(void)
             tb710fu_key_filter_reset(&gKeyFilter);
             keys_submit(0);
         }
+        // Existing key poller is the deadline fallback. Do not add a timer
+        // to normal screen-off idle or call IOKit from masked board restore.
+        if (gPenSleep.timeout(now)) thread_call_enter(gPenSleepWork);
         if (wakePromoteRetryNs != 0u && now >= wakePromoteRetryNs) {
             wakePromoteRetryNs = 0u;
             const char *reason = wakePromoteReason ? wakePromoteReason : "PowerButton";
             wakePromoteReason = nullptr;
-            const bool coverClosedNow = (gCoverPin.va != 0u) &&
-                                        ((tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) == 0u);
-            if (!coverClosedNow) {
+            if (!standbyCoverClosed()) {
                 if (auto *root = ::IOService::getPMRootDomain()) {
                     root->requestUserActive(gKeysDevice, reason);
                 }
@@ -4450,7 +4734,9 @@ void keys_loop(void)
                 if (auto *root = ::IOService::getPMRootDomain()) {
                     TB710FU_LOG("standby: requesting IOPMrootDomain sleep (kIOPMSleepNow)\n");
                     __atomic_add_fetch(&gStandbyRequests, 1u, __ATOMIC_RELAXED);
-                    (void)root->receivePowerNotification(kIOPMSleepNow);
+                    const uint64_t requestToken = beginPenSleep();
+                    if (root->receivePowerNotification(kIOPMSleepNow) != kIOReturnSuccess)
+                        endPenSleep(Tb710fuPenSleep::Refused, requestToken);
                 }
             }
         }
@@ -4487,14 +4773,23 @@ void keys_loop(void)
                 sysSleepDeadlineNs = 0u;
                 wakePromoteRetryNs = 0u;
                 wakePromoteReason = nullptr;
-                if (tb710fu_backlight_is_off()) {
+                bool ready = true;
+                const bool closed = standbyCoverClosed();
+                const bool entering = !closed && gEntryKey.press();
+                const uint32_t touchTicket = gTouchResume.ticket();
+                const bool retry = !closed && !entering && tb710fu_gop_retry_on_power &&
+                                   tb710fu_gop_retry_on_power(&ready);
+                if (entering || retry || tb710fu_backlight_is_off()) {
                     pwrSwallowed = true;
-                    TB710FU_LOG("keys: power down (asleep) -> wake + backlight ON\n");
-                    (void)tb710fu_backlight_power(true);
-                    if (auto *root = ::IOService::getPMRootDomain()) {
-                        root->requestUserActive(gKeysDevice, "PowerButton");
+                    pwrDownNs = holdUntilNs = 0;
+                    if (ready && !closed && (!retry || !standbyCoverClosed())) {
+                        if (!entering) (void)tb710fu_backlight_power(true);
+                        if (auto *root = ::IOService::getPMRootDomain()) {
+                            root->requestUserActive(gKeysDevice, "PowerButton");
+                        }
+                        __atomic_add_fetch(&gKeyWakes, 1u, __ATOMIC_RELAXED);
                     }
-                    __atomic_add_fetch(&gKeyWakes, 1u, __ATOMIC_RELAXED);
+                    if (retry && ready) resumeTouchAfterPanel(touchTicket);
                 } else {
                     pwrSwallowed = false;
                     pwrDownNs = now;
@@ -4553,16 +4848,18 @@ void keys_loop(void)
                 const int32_t prevClosed = __atomic_load_n(&gCoverClosed, __ATOMIC_RELAXED);
                 if (prevClosed != rawClosed) {
                     __atomic_store_n(&gCoverClosed, rawClosed, __ATOMIC_RELEASE);
+                    if (tb710fu_backlight_is_off()) tb710fu_touch_panel_changed();
                     if (prevClosed >= 0) {
                         if (rawClosed) {
                             pwrSleepDeadlineNs = 0u;
                             wakePromoteRetryNs = 0u;
                             wakePromoteReason = nullptr;
-                            if (!tb710fu_backlight_is_off()) {
+                            // Serialize even an apparently redundant OFF with
+                            // the early blank's in-flight restore.
+                            const bool wasLit = !tb710fu_backlight_is_off();
+                            if (tb710fu_backlight_power(false) && wasLit) {
                                 TB710FU_LOG("cover: closed (GPIO66=0) -> backlight OFF\n");
-                                if (tb710fu_backlight_power(false)) {
-                                    __atomic_add_fetch(&gCoverCloses, 1u, __ATOMIC_RELAXED);
-                                }
+                                __atomic_add_fetch(&gCoverCloses, 1u, __ATOMIC_RELAXED);
                             }
                             if (!__atomic_load_n(&gNoSleepEnabled, __ATOMIC_ACQUIRE) &&
                                 __atomic_load_n(&tb710fu_wake_ready, __ATOMIC_ACQUIRE)) {
@@ -5362,14 +5659,32 @@ extern "C" int tb710fu_cover_is_closed(void)
     return (int)__atomic_load_n(&gCoverClosed, __ATOMIC_ACQUIRE);
 }
 
+extern "C" uint64_t tb710fu_pen_sleep_token(void)
+{
+    return gPenSleep.token();
+}
+
+extern "C" void tb710fu_pen_sleep_relit(uint64_t token)
+{
+    if (!tb710fu_backlight_is_off()) endPenSleep(Tb710fuPenSleep::Relit, token);
+}
+
 extern "C" int tb710fu_double_tap_wake_get(void)
 {
     return __atomic_load_n(&gDtwEnabled, __ATOMIC_ACQUIRE) ? 1 : 0;
 }
 
+extern "C" void tb710fu_touch_panel_changed(void)
+{
+    __atomic_fetch_add(&gDarkTouchEvent, 1u, __ATOMIC_RELEASE);
+    thread_wakeup(event_t(&gDarkTouchEvent));
+}
+
 extern "C" void tb710fu_double_tap_wake_set(int enabled)
 {
-    __atomic_store_n(&gDtwEnabled, enabled ? 1 : 0, __ATOMIC_RELEASE);
+    const int32_t value = enabled ? 1 : 0;
+    if (__atomic_exchange_n(&gDtwEnabled, value, __ATOMIC_ACQ_REL) != value &&
+        tb710fu_backlight_is_off()) tb710fu_touch_panel_changed();
 }
 
 extern "C" int tb710fu_no_sleep_get(void)
@@ -5409,7 +5724,8 @@ extern "C" size_t tb710fu_standby_status(char *dst, size_t capacity)
 
 extern "C" bool tb710fu_touch_has_fw(void)
 {
-    return gTouchFw != nullptr && gTouchFwBytes > 0u;
+    return __atomic_load_n(&gTouchReady, __ATOMIC_ACQUIRE) && gTouchFwLock &&
+           gTouchFw != nullptr && gTouchFwBytes > 0u;
 }
 
 extern "C" int tb710fu_cdc_keep_in_sleep_get(void)
@@ -5444,6 +5760,60 @@ extern "C" int tb710fu_pen_get(void)
     return __atomic_load_n(&gPenEnabled, __ATOMIC_ACQUIRE) ? 1 : 0;
 }
 
+extern "C" int tb710fu_pen_sleep_get(void)
+{
+    return __atomic_load_n(&gPenSleepEnabled, __ATOMIC_ACQUIRE);
+}
+
+extern "C" void tb710fu_pen_sleep_set(int enabled)
+{
+    const int val = enabled == 1;
+    if (__atomic_exchange_n(&gPenSleepEnabled, val, __ATOMIC_ACQ_REL) != val)
+        __atomic_add_fetch(&gPenSleepChanges, 1u, __ATOMIC_RELEASE);
+    if (enabled != 1) endPenSleep(Tb710fuPenSleep::Disabled);
+}
+
+extern "C" bool tb710fu_pen_sleep_tickle(IOService *device, const char *reason)
+{
+    return gPenSleep.owner() && device &&
+           gPenSleep.displayTickle(device->getRegistryEntryID(), reason, now_ns());
+}
+
+extern "C" size_t tb710fu_pen_sleep_status(char *dst, size_t capacity)
+{
+    if (!dst || !capacity) return 0;
+    auto &s = gPenSleep;
+    const int n = snprintf(dst, capacity,
+        "v=1 enabled=%d ready=%d pending=%d active=%d starts=%u attempts=%u missing=%u "
+        "rejected=%u busy=%u acquired=%u released=%u expired=%u tickles=%u last=%u latency_us=%u "
+        "changes=%u pen=%d",
+        tb710fu_pen_sleep_get(), __atomic_load_n(&gKeysReady, __ATOMIC_ACQUIRE) && gPenSleepWork,
+        s.token() != 0, s.owner() != 0, s.read(s.starts), s.read(s.attempts), s.read(s.missing),
+        s.read(s.rejected), s.read(s.busy), s.read(s.acquired), s.read(s.released),
+        s.read(s.expired), s.read(s.tickles), s.read(s.last), s.read(s.latencyUs),
+        __atomic_load_n(&gPenSleepChanges, __ATOMIC_ACQUIRE), tb710fu_pen_get());
+    return n > 0 && (size_t)n < capacity ? (size_t)n : 0;
+}
+
+// Separate from the fixed v1 field record. End counts describe windows,
+// including failed matches. Filtered counts only accepted fallback tickles,
+// never raw pen activity. Hold time uses awake time at actual open and close.
+extern "C" size_t tb710fu_pen_sleep_detail(char *dst, size_t capacity)
+{
+    if (!dst || !capacity) return 0;
+    using S = Tb710fuPenSleep;
+    auto &s = gPenSleep;
+    const int n = snprintf(dst, capacity,
+        "v=1 starts=%u coalesced=%u acquired=%u released=%u filtered=%u last_held_us=%llu "
+        "timeout=%u cancelled=%u refused=%u waking=%u relit=%u disabled=%u pen_off=%u stopped=%u",
+        s.read(s.starts), s.read(s.coalesced), s.read(s.acquired), s.read(s.released), s.read(s.tickles),
+        (unsigned long long)__atomic_load_n(&s.lastHeldUs, __ATOMIC_ACQUIRE), s.read(s.expired),
+        s.read(s.ended[S::Cancelled]), s.read(s.ended[S::Refused]), s.read(s.ended[S::Waking]),
+        s.read(s.ended[S::Relit]), s.read(s.ended[S::Disabled]), s.read(s.ended[S::PenOff]),
+        s.read(s.ended[S::Stopped]));
+    return n > 0 && (size_t)n < capacity ? (size_t)n : 0;
+}
+
 extern "C" void tb710fu_pen_set(int enabled)
 {
     const int val = enabled ? 1 : 0;
@@ -5452,6 +5822,7 @@ extern "C" void tb710fu_pen_set(int enabled)
                         __atomic_load_n(&gPenLastCmdRc, __ATOMIC_ACQUIRE) != TB710FU_NVT_OK))
         apply_pen_mode();
     if (!val) {
+        endPenSleep(Tb710fuPenSleep::PenOff);
         __atomic_store_n(&gPenProUntilNs, 0ull, __ATOMIC_RELEASE);
         __atomic_store_n(&gPenProManual, 0, __ATOMIC_RELEASE);
         tb710fu_pen_pairing_set(0);
@@ -5533,7 +5904,9 @@ extern "C" size_t tb710fu_touch_status(char *dst, size_t capacity)
     const int n = snprintf(dst, capacity,
         "mode=%u seq=%u frames=%u contacts=%u delivered=%u direct_peak=%u key_peak=%u "
         "cancelled=%u hid_failures=%u pad_failures=%u pad_releases=%u toggles=%u last_toggle_us=%u "
-        "pointer_reports=%u pointer_failures=%u fw_addon=%u",
+        "pointer_reports=%u pointer_failures=%u fw_addon=%u cancel_resume=%u "
+        "raw_contacts=%u fw_stops=%u fw_info=%u fw_prefix=%u fw_loads=%u fw_ok=%u "
+        "fw_cause=%u fw_rc=%d fw_reset=%u fw_page=%u fw_stage=%u fw_attempt=%u fw_ms=%u",
         uint32_t(mode), uint32_t(mode >> 32),
         __atomic_load_n(&gTouchFrames, __ATOMIC_RELAXED),
         __atomic_load_n(&gTouchContacts, __ATOMIC_RELAXED),
@@ -5548,7 +5921,21 @@ extern "C" size_t tb710fu_touch_status(char *dst, size_t capacity)
         __atomic_load_n(&gTouchSwitchUs, __ATOMIC_RELAXED),
         __atomic_load_n(&gPointerReports, __ATOMIC_RELAXED),
         __atomic_load_n(&gPointerFailures, __ATOMIC_RELAXED),
-        (gTouchFw && gTouchFwBytes > 0u) ? 1u : 0u);
+        (gTouchFw && gTouchFwBytes > 0u) ? 1u : 0u,
+        __atomic_load_n(&gTouchCancelResume, __ATOMIC_RELAXED),
+        __atomic_load_n(&gTouchRawContacts, __ATOMIC_RELAXED),
+        __atomic_load_n(&gTouchWake.stops, __ATOMIC_RELAXED),
+        __atomic_load_n(&gTouchWake.info, __ATOMIC_RELAXED),
+        __atomic_load_n(&gTouchWake.prefix, __ATOMIC_RELAXED),
+        __atomic_load_n(&gTouchWake.loads, __ATOMIC_RELAXED),
+        __atomic_load_n(&gTouchWake.ok, __ATOMIC_RELAXED),
+        __atomic_load_n(&gTouchWake.cause, __ATOMIC_RELAXED),
+        __atomic_load_n(&gTouchWake.rc, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gTouchWake.reset, __ATOMIC_RELAXED),
+        __atomic_load_n(&gTouchWake.page, __ATOMIC_RELAXED),
+        __atomic_load_n(&gTouchWake.stage, __ATOMIC_RELAXED),
+        __atomic_load_n(&gTouchWake.attempt, __ATOMIC_RELAXED),
+        __atomic_load_n(&gTouchWake.ms, __ATOMIC_RELAXED));
     return n <= 0 ? 0 : size_t(n) < capacity ? size_t(n) : capacity - 1;
 }
 
@@ -6009,7 +6396,7 @@ extern "C" int tb710fu_input_start(void)
             if (buf && tb710fu_fw_read(handle, 0u, buf, (size_t)sz) == 0) {
                 struct tb710fu_nvt_firmware parsed{};
                 if (tb710fu_nvt_firmware_parse(buf, (size_t)sz, &parsed) == TB710FU_NVT_OK &&
-                    parsed.dlm_crc_valid) {
+                    parsed.dlm_crc_valid && tb710fu_nvt_validate_download(buf, (size_t)sz) == TB710FU_NVT_OK) {
                     gTouchFw = buf;
                     gTouchFwBytes = (size_t)sz;
                     TB710FU_LOG("firmware: staged %zu bytes from addon (ilm=0x%x+%u dlm=0x%x+%u)\n",
@@ -6055,6 +6442,7 @@ extern "C" void tb710fu_input_stop(void)
 {
     __atomic_store_n(&tb710fu_wake_ready, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gStop, 1, __ATOMIC_RELEASE);
+    endPenSleep(Tb710fuPenSleep::Stopped);
     forget_pen_service();
     torchPark(true);
     tb710fu_pen_dock_suspend(1);

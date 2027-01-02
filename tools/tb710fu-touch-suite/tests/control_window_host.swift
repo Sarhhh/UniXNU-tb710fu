@@ -2,6 +2,7 @@
 // Exercise the shipping controller and SwiftUI hierarchy on an unshown window.
 // Do not start the HID bridge, take focus or submit any settings.
 import AppKit
+import Carbon
 import Combine
 import SwiftUI
 
@@ -186,9 +187,116 @@ struct ControlWindowHost {
         print("PASS OPD pen: signed-in switch, authorization, companion exclusion, pause, recovery and live options")
     }
 
+    @MainActor private static func checkPanel(_ store: TouchControlStore, _ telemetry: OPDTelemetryStore) {
+        store.onLockScreen = { preconditionFailure("layout invoked a lock action") }
+        store.onPowerAction = { _ in preconditionFailure("layout invoked a power action") }
+        precondition(OPDPanelPower.allCases.map(\.label) == ["锁屏", "睡眠", "重启", "关机"])
+        for action in OPDPanelPower.allCases {
+            precondition(NSImage(systemSymbolName: action.symbol, accessibilityDescription: nil) != nil)
+            let event = action.confirmationEvent() // Construct only. Never send a power event in tests.
+            if action == .restart || action == .shutdown {
+                precondition(event?.eventClass == AEEventClass(kCoreEventClass))
+                precondition(event?.eventID == (action == .restart ? 0x72727374 : 0x7273646e))
+                let address = event?.attributeDescriptor(forKeyword: AEKeyword(keyAddressAttr))
+                precondition(address?.descriptorType == DescType(typeProcessSerialNumber))
+            } else {
+                precondition(event == nil)
+            }
+        }
+        // Deterministic preview only. Do not call any of the device setters.
+        let saved = (telemetry.alsEnable, store.autoRotateEnable, store.rotationLocked,
+                     telemetry.torch, telemetry.doubleTap, telemetry.pen, telemetry.hallEnable)
+        defer {
+            (telemetry.alsEnable, store.autoRotateEnable, store.rotationLocked,
+             telemetry.torch, telemetry.doubleTap, telemetry.pen, telemetry.hallEnable) = saved
+        }
+        telemetry.alsEnable = true
+        store.autoRotateEnable = true
+        store.rotationLocked = false
+        telemetry.torch = false
+        telemetry.doubleTap = false
+        telemetry.pen = true
+        telemetry.hallEnable = true
+        var count = 0
+        for mode in 0...3 {
+            let sample = OPDCoreTelemetrySample()
+            sample.kernelAvailable = mode != 0
+            sample.tbPower = mode >= 2
+            sample.dpuRefreshHz = 120
+            sample.tbModeText = "均衡模式"
+            sample.batValid = true
+            sample.socPct = 78
+            sample.dischg = mode != 3
+            sample.batteryPowerValid = true
+            sample.powerMw = mode == 3 ? 11800 : -4200
+            sample.vbatMv = 4100
+            sample.ibatMa = mode == 3 ? 2878 : -1024
+            sample.tbBatTempValid = true
+            sample.batTempC = 31.5
+            sample.cpuTotalUsage = 0.18
+            sample.gpuUp = true
+            sample.gpuBusyPct = 12
+            sample.wifiRxBps = 265000
+            sample.wifiTxBps = 42000
+            sample.usbOnline = mode == 3
+            sample.usbInputPowerValid = mode == 3
+            sample.batteryCharging = mode == 3
+            sample.tbUsbType = "USB PD"
+            sample.vbusMv = 9000
+            sample.ibusMa = 1980
+            sample.tbContractValid = mode == 3
+            sample.tbRequestMv = 9000
+            sample.tbRequestMa = 3000
+            sample.tbRequestMw = 27000
+            telemetry.sample = sample
+            var menu = OPDPopoverView(store: store, telemetry: telemetry, onDismiss: {},
+                                      onOpenMainWindow: { _ in })
+            let row = NSHostingView(rootView: menu.healthAndEntryRow.fixedSize()).fittingSize
+            let power = NSHostingView(rootView: menu.powerActions.frame(width: 440)).fittingSize
+            let tiles = NSHostingView(rootView: menu.boardControls.frame(width: 440)).fittingSize
+            let size = NSHostingView(rootView: menu).fittingSize
+            print("panel mode=\(mode) row=\(row) actions=\(power) tiles=\(tiles) size=\(size)")
+            fflush(stdout)
+            precondition(size.width == 464 && row.width <= size.width - 24 && row.height == 44)
+            precondition(power.height == 48 && tiles.height == 104 && size.height == 472)
+            for (width, height) in [(1600, 1000), (1000, 1600), (1024, 640), (960, 600), (430, 350)] {
+                let vf = CGRect(x: -width, y: -80, width: width, height: height)
+                let frame = OPDPanelLayout.frame(in: vf)
+                menu.availableSize = frame.size
+                let fit = NSHostingView(rootView: menu).fittingSize
+                precondition(vf.contains(frame) && fit == frame.size && fit.height <= CGFloat(height) - 16,
+                             "fit \(fit) / \(frame) overflows \(vf)")
+                precondition(fit.height >= min(size.height, CGFloat(height) - 16) - 1, "collapsed \(fit) / \(size)")
+                if mode >= 2 && (height == 1000 || height == 350) {
+                    let name = (mode == 3 ? "plugged" : "battery") + (height == 350 ? "-short" : "")
+                    renderPanel(menu, size: frame.size, name: name)
+                }
+                count += 1
+            }
+        }
+        print("PASS panel: \(count) layouts and two confirmation-only Apple events")
+    }
+
+    @MainActor private static func renderPanel(_ menu: OPDPopoverView, size: CGSize, name: String) {
+        guard let path = ProcessInfo.processInfo.environment["OPD_PANEL_RENDER_DIR"] else { return }
+        // Offscreen NSGlassEffectView snapshots omit the composited layer.
+        // Render only this SwiftUI tree, on a synthetic background.
+        let backdrop = LinearGradient(colors: [Color(red: 0.25, green: 0.30, blue: 0.35),
+                                                Color(red: 0.12, green: 0.13, blue: 0.17)],
+                                      startPoint: .topLeading, endPoint: .bottomTrailing)
+        let renderer = ImageRenderer(content: menu.background(backdrop))
+        renderer.proposedSize = ProposedViewSize(size)
+        guard let image = renderer.cgImage,
+              let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]),
+              png.count > 8000 else { fatalError("missing panel image") }
+        precondition(image.width == Int(size.width) && image.height == Int(size.height))
+        try! png.write(to: URL(fileURLWithPath: path).appendingPathComponent("panel-\(name).png"))
+    }
+
     @MainActor static func main() {
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
+        OPDUnlockDaemonClient.verifyIdleObserver()
         checkSecureWatch()
         checkPen()
         let store = TouchControlStore()
@@ -233,17 +341,7 @@ struct ControlWindowHost {
         precondition(!window.isVisible)
         precondition(telemetry.audioOutput.polling.task == nil)
         precondition(!assist.session.running, "browsing settings must not attach to input")
-        store.onLockScreen = { preconditionFailure("layout invoked a lock action") }
-        let sample = OPDCoreTelemetrySample()
-        sample.tbPower = true
-        sample.dpuRefreshHz = 120
-        telemetry.sample = sample
-        let menu = OPDPopoverView(store: store, telemetry: telemetry, onDismiss: {},
-                                   onOpenMainWindow: { _ in }, onHeightChange: { _ in })
-        let row = NSHostingView(rootView: menu.healthAndEntryRow.fixedSize()).fittingSize
-        let size = NSHostingView(rootView: menu).fittingSize
-        precondition(size.width == 348 && row.width <= size.width - 16 && row.height == 28,
-                     "menu row \(row) overflows panel \(size)")
+        checkPanel(store, telemetry)
 
         checkAudio(telemetry, controller, window)
         // A covered window may retain the independent menu bar / torch timer.
@@ -270,7 +368,7 @@ struct ControlWindowHost {
         telemetry.setMainWindowVisible(false)
         telemetry.stop()
         precondition(!telemetry.bridge.isPolling)
-        print("menu: row=\(row) panel=\(size) pause=ok")
+        print("menu: pause=ok")
         print("control window: sections=\(sections.count) layouts=\(count) unchanged_publishes=\(invalidations) max_ms=\(Int(worst * 1000))")
     }
 }

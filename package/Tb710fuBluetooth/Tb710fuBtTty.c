@@ -406,6 +406,37 @@ static int bt_le_status_sysctl SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_kern,OID_AUTO,qbt_le_status,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,NULL,0,
             bt_le_status_sysctl,"A","WCN7850 LE discovery status");
 
+/* Sample on the next synchronous setup or accept. Never cut an active
+ * link or change the controller's advertised BR/EDR or LE features. */
+int qbt_sco_block = 0;
+SYSCTL_INT(_kern,OID_AUTO,qbt_sco_block,CTLFLAG_RW|CTLFLAG_LOCKED,&qbt_sco_block,0,
+           "Set to 1 to decline new SCO/eSCO setup and accept commands");
+static struct qbt_sco_stats bt_sco;
+void qbt_transport_sco_report(const struct qbt_sco_stats *stats)
+{
+    lck_mtx_lock(&bt_tty_lock);
+    bt_sco = *stats;
+    lck_mtx_unlock(&bt_tty_lock);
+}
+static int bt_sco_status_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp,arg1,arg2)
+    if (req->newptr) return EPERM;
+    lck_mtx_lock(&bt_tty_lock);
+    const struct qbt_sco_stats s = bt_sco;
+    lck_mtx_unlock(&bt_tty_lock);
+    char line[256];
+    int n = snprintf(line,sizeof(line),
+        "block=%u setup=%u linked=%u rejected=%u blocked=%u "
+        "tx=%u rx=%u overlap=%u tx_fail=%u hw_error=%u",
+        (unsigned)(__atomic_load_n(&qbt_sco_block,__ATOMIC_RELAXED)==1),
+        s.setup,s.linked,s.rejected,s.blocked,s.tx,s.rx,s.overlap,s.tx_fail,s.hw_error);
+    if (n < 0 || (size_t)n >= sizeof(line)) return EOVERFLOW;
+    return SYSCTL_OUT(req,line,(size_t)n+1);
+}
+SYSCTL_PROC(_kern,OID_AUTO,qbt_sco_status,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,NULL,0,
+            bt_sco_status_sysctl,"A","WCN7850 synchronous H4 traffic and hardware errors");
+
 static int bt_tty_boot_sysctl SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp,arg1,arg2)

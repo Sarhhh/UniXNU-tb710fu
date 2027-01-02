@@ -1,0 +1,527 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Drive the real A750 worker, PM calls and governor wait through timed samples."""
+from pathlib import Path
+import runpy
+import unittest
+
+
+FIXTURE = runpy.run_path(str(Path(__file__).with_name("test_tb710fu_a750.py")))
+PACKAGE = FIXTURE["PACKAGE"]
+
+
+def worker(gpu, cpu):
+    def part(source, start, stop):
+        i = source.index(start)
+        return source[i:source.index(stop, i)]
+
+    return "\n".join([
+        r"""
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <initializer_list>
+#include "Tb710fuPowerPolicy.h"
+#include "Tb710fuA750/Tb710fuA750DcvsSource.h"
+using wait_result_t = int;
+using event_t = void *;
+enum { AdrenoHfiSuccess, THREAD_WAITING, THREAD_UNINT, NSEC_PER_MSEC,
+       THREAD_AWAKENED, THREAD_CONTINUE_NULL };
+uint32_t native_gpu_dcvs[4];
+bool gGraphicsLive = true;
+""",
+        part(cpu, "uint64_t gInteractionStart =", "struct sysctl_oid gPowerModeOid"),
+        part(cpu, 'extern "C" int tb710fu_latency_policy(void) {', 'extern "C" void tb710fu_cpu_sleep_prepare('),
+        part(gpu, "uint32_t gDcvsState =", "struct GpuLlccSliceState"),
+        part(gpu, "static volatile uint32_t gGpuResetting", "IOReturn gpuRestartHandler"),
+        r"""
+struct Stop {};
+struct Tick {
+    unsigned wait, blocked, level, busy, smooth, render;
+};
+enum Fault { NoFault, CounterFault, VoteFault };
+struct Device {
+    Tick ticks[96];
+    unsigned pos, limit, level, busyPct, submits, retired, stalls, temperatures;
+    uint32_t counter;
+    uint64_t now;
+    int mode, temp;
+    bool dark, unknown, badTemp, terminated;
+    Fault fault;
+    void (*onBlock)();
+    void (*onVote)(unsigned);
+    void (*onEnqueue)();
+    void (*onFence)();
+} s;
+struct IOMemoryMap { uintptr_t getVirtualAddress() { return 1; } void release() {} } map;
+IOMemoryMap *mapMmio(uint64_t, int) { return &map; }
+int current_thread() { return 1; }
+void thread_terminate(int) { assert(s.fault != NoFault); s.terminated = true; }
+void IOSleep(unsigned ms) { assert(ms == 2); ++s.stalls; }
+bool hfiHealthy() { return true; }
+int hfiCoreRead32(unsigned reg, uint32_t &v) {
+    if (reg == 0x1f844u && s.fault == CounterFault) return 1;
+    v = reg == 0x1f844u ? s.counter : 1;
+    return 0;
+}
+int hfiCoreWrite32(unsigned, uint32_t) { assert(false); return 1; }
+unsigned hfiExchange(unsigned, const uint32_t *, unsigned, uint32_t &, uint32_t &) {
+    assert(false); return 1;
+}
+bool sendDcvsVote(unsigned level) {
+    assert(level && level <= 12);
+    if (s.fault == VoteFault && level > 1) return false;
+    s.level = level;
+    if (s.onVote) s.onVote(level);
+    return true;
+}
+bool native_adreno_fences(uint32_t *sub, uint32_t *ret) {
+    if (s.onFence) s.onFence();
+    if (s.unknown) return false;
+    *sub = s.submits;
+    *ret = s.retired;
+    return true;
+}
+void PE_parse_boot_argn(const char *, unsigned *out, unsigned) { *out = 1; }
+int tb710fu_power_mode() { return s.mode; }
+bool readGpuTemperature(uintptr_t, int &t) {
+    ++s.temperatures;
+    t = s.temp;
+    return !s.badTemp;
+}
+uint64_t mach_absolute_time() { return s.now; }
+void absolutetime_to_nanoseconds(uint64_t t, uint64_t *out) { *out = t; }
+extern "C" uint64_t tb710fu_touch_last_mach() { return 0; }
+extern "C" bool tb710fu_backlight_is_off() { return s.dark; }
+void thread_wakeup(event_t) {}
+void clear_wait(int, int) { s.now += 1000; }
+int assert_wait_timeout(event_t, int, unsigned ms, int) {
+    if (s.pos == s.limit) throw Stop{};
+    s.ticks[s.pos++] = {ms, 0, s.level, gDcvsBusy, gDcvsEwmaBusy, gDcvsActiveRender};
+    if (s.onEnqueue) s.onEnqueue();
+    return THREAD_WAITING;
+}
+void thread_block(int) {
+    auto &t = s.ticks[s.pos - 1];
+    t.blocked = t.wait;
+    if (s.onBlock) s.onBlock();
+    s.now += t.blocked * 1000000ull;
+    s.counter += t.blocked * 192u * s.busyPct; // 19.2 MHz XO
+}
+""",
+        part(cpu, "// The touch and display workloops", "void detectCpuDomains() {"),
+        part(gpu, 'extern "C" void tb710fu_a750_job_submitted(void)',
+             'extern "C" int tb710fu_a750_temp_deci_c(void)'),
+        part(gpu, 'extern "C" bool sheng_sched_has_active_gpu_render(void)', "// ---- Stage 13:"),
+        gpu[gpu.index('extern "C" void tb710fu_a750_sleep_prepare(void)\n{'):],
+        r"""
+void init(unsigned limit) {
+    s = {};
+    s.limit = limit;
+    s.temp = 520;
+    s.level = 1;
+    s.now = 1000000000;
+    gInteractionStart = gPolicyChanged = gDcvsDisplayWaitMach = 0;
+    gDcvsForceLevel = gDcvsIdleArmed = gDcvsActiveRender = 0;
+    gDcvsBusy = gDcvsEwmaBusy = 0;
+    gDcvsBcl = 1;
+    gDcvsSample = {};
+}
+void run() {
+    try { dcvsWorker(nullptr, 0); } catch (Stop &) {}
+    assert(s.pos == s.limit);
+}
+void submit(bool done) {
+    ++s.submits;
+    if (done) s.retired = s.submits;
+    tb710fu_a750_job_submitted();
+}
+"""])
+
+
+def replay(scenario):
+    cpu = (PACKAGE / "Tb710fuCpuFreq.cpp").read_text(encoding="utf-8")
+    FIXTURE["run"](worker(FIXTURE["DRIVER"], cpu), scenario)
+
+
+class DcvsTests(unittest.TestCase):
+    def test_worker_exit_retires_the_render_hint(self):
+        replay(r"""
+int main() {
+    for (Fault f : {CounterFault, VoteFault}) {
+        init(5);
+        s.busyPct = 100;
+        s.onBlock = f == CounterFault
+            ? +[] { if (s.pos == 5) s.fault = CounterFault; }
+            : +[] { if (s.pos == 5) s.fault = VoteFault; };
+        run();
+        assert(s.ticks[4].render && s.ticks[4].smooth && s.ticks[4].busy == 100);
+        assert(s.terminated && gDcvsState == 4 && !native_gpu_dcvs[0]);
+        assert(!gDcvsSample.stamp && !gDcvsPeerThermal.sampleMach);
+        assert(!sheng_sched_has_active_gpu_render() && !gDcvsBusy && !gDcvsEwmaBusy);
+    }
+}
+""")
+
+    def test_fence_races_and_aborted_park_history(self):
+        replay(r"""
+enum Case { Park, Reset, Blank, Saver };
+Case edge;
+bool raised;
+int main() {
+    for (Case c : {Park, Reset, Blank, Saver}) {
+        edge = c;
+        init(4);
+        raised = false;
+        s.onBlock = [] {
+            if (s.pos == 2) submit(false);
+            s.busyPct = s.pos == 3 ? 100 : 0;
+        };
+        s.onFence = [] {
+            if (s.pos != 3) return;
+            if (edge == Park) tb710fu_a750_sleep_prepare();
+            if (edge == Reset) { discardDcvsHistory(); restartDcvsSampling(); }
+            if (edge == Blank) s.dark = true;
+            if (edge == Saver) s.mode = TbPower::Saver;
+        };
+        s.onVote = [](unsigned level) { if (s.pos == 3 && level > 1) raised = true; };
+        run();
+        assert(!raised);
+        if (c == Park) tb710fu_a750_sleep_resume();
+        gDcvsResample = 0;
+    }
+    static unsigned fresh;
+    for (fresh = 0; fresh <= 2; ++fresh) {
+        init(5);
+        s.mode = TbPower::Performance;
+        s.onBlock = [] {
+            if (s.pos != 2) return;
+            submit(true); submit(true);
+            tb710fu_a750_sleep_prepare();
+            tb710fu_a750_sleep_resume();
+            for (unsigned j = 0; j < fresh; ++j) submit(true);
+        };
+        run();
+        assert(s.ticks[3].level == (fresh == 2 ? 6u : 1u));
+    }
+}
+""")
+
+    def test_finished_burst_preserves_next_frame_and_thermal_cadence(self):
+        replay(r"""
+int main() {
+    for (int mode : {0, 2}) {
+        init(5);
+        s.mode = mode;
+        s.onBlock = [] {
+            if (s.pos == 2) {
+                assert(gDcvsIdleArmed);
+                s.ticks[1].blocked = 12;
+                submit(false);
+            }
+            if (s.pos == 3) {
+                s.busyPct = 10;
+                s.retired = s.submits;
+            }
+            if (s.pos == 4) submit(true);
+            if (s.pos == 5) assert(s.temperatures == 1);
+        };
+        run();
+        assert(s.ticks[2].wait == 6 && s.ticks[3].wait == 10);
+        assert(s.ticks[3].level == 1 && s.ticks[4].level == (mode ? 6u : 4u));
+    }
+}
+""")
+
+    def test_lit_train_only_accelerates_the_fresh_follow_up(self):
+        replay(r"""
+enum Case { Normal, Single, Stream, Saver, Hot, Disabled, Dark, Park, Failed, Late };
+Case scenario;
+void follow() {
+    if (s.pos == 2) {
+        s.ticks[1].blocked = 12;
+        submit(true);
+    }
+    if (s.pos == 3) {
+        s.ticks[2].blocked = scenario == Late ? 120 : 100;
+        if (scenario == Hot) s.temp = 940;
+        if (scenario == Disabled) gDcvsBcl = 2;
+        if (scenario == Dark) s.dark = true;
+        if (scenario == Failed) s.badTemp = true;
+        if (scenario == Park) { tb710fu_a750_sleep_prepare(); tb710fu_a750_sleep_resume(); }
+        if (scenario != Single) submit(true);
+    }
+    if (scenario == Stream && s.pos >= 4) submit(true);
+}
+int main() {
+    for (Case c : {Normal, Single, Stream, Saver, Hot, Disabled, Dark, Park, Failed, Late}) {
+        init(45);
+        s.onBlock = follow;
+        scenario = c;
+        if (c == Saver) s.mode = TbPower::Saver;
+        run();
+        assert(s.ticks[2].level == 1);
+        if (c == Normal || c == Stream) assert(s.ticks[3].level == 4);
+        else assert(s.ticks[3].level == 1);
+        if (c == Stream) assert(s.ticks[44].level <= 2);
+        if (c == Normal || c == Single) assert(s.ticks[44].level == 1);
+        for (unsigned i = 0; i < s.limit; ++i) assert(!s.ticks[i].render);
+    }
+}
+""")
+
+    def test_early_vote_expires_and_requires_a_valid_lit_sample(self):
+        replay(r"""
+enum Case { Pair, Single, Dark, Hot, Saver, Invalid, Disabled, Forced, Stream, Park };
+Case scenario;
+void workload() {
+    if (s.pos == 2) {
+        s.ticks[1].blocked = 60;
+        if (scenario == Dark) s.dark = true;
+        if (scenario == Hot) s.temp = 940;
+        if (scenario == Invalid) s.badTemp = true;
+        if (scenario == Disabled) gDcvsBcl = 2;
+        if (scenario == Forced) gDcvsForceLevel = 1;
+        submit(true);
+    }
+    if (s.pos == 3 && scenario == Park) {
+        tb710fu_a750_sleep_prepare();
+        tb710fu_a750_sleep_resume();
+    }
+    if (s.pos == 3 && scenario == Pair) {
+        s.ticks[2].blocked = 100;
+        submit(true);
+    }
+    if (s.pos >= 3 && scenario == Stream) submit(true);
+}
+int main() {
+    for (int mask = 0; mask <= TbPower::LatencyMask; ++mask)
+    for (Case c : {Pair, Single, Dark, Hot, Saver, Invalid, Disabled, Forced, Stream, Park}) {
+        init(45);
+        scenario = c;
+        gLatencyPolicy = mask;
+        if (c == Saver) s.mode = TbPower::Saver;
+        s.onBlock = workload;
+        run();
+        const bool early = mask & TbPower::EarlyGpuVote;
+        const bool eligible = c == Pair || c == Single || c == Stream || c == Park;
+        assert(s.ticks[2].level == (early && eligible ? 4u : 1u));
+        if (c == Pair || c == Stream) assert(s.ticks[3].level == (early ? 6u : 4u));
+        assert(s.ticks[44].level <= (c == Stream ? 2u : 1u));
+        for (unsigned i = 0; i < s.limit; ++i) assert(!s.ticks[i].render);
+    }
+}
+""")
+
+    def test_first_busy_window_after_idle(self):
+        replay(r"""
+enum Case { Heavy, Retired, Finished, Unknown, Unlocked, NoBcl, Forced, Hot,
+            BadSample, Dark, Cancelled, ChangeMode, Short, Delayed };
+Case scenario;
+unsigned load;
+void edge() {
+    auto &tick = s.ticks[s.pos - 1];
+    if (s.pos == 2) {
+        assert(gDcvsIdleArmed);
+        tick.blocked = 12;
+        if (scenario == NoBcl) gDcvsBcl = 2;
+        if (scenario == Forced) gDcvsForceLevel = 3;
+        if (scenario == Dark) s.dark = true;
+        if (scenario == Unknown || scenario == Unlocked) s.unknown = true;
+        submit(scenario == Retired);
+    } else if (s.pos == 3) {
+        s.busyPct = load;
+        if (scenario == Finished) s.retired = s.submits;
+        if (scenario == Unlocked) s.unknown = false;
+        if (scenario == Hot) s.temp = 940;
+        if (scenario == BadSample) s.badTemp = true;
+        if (scenario == Cancelled) s.dark = true;
+        if (scenario == ChangeMode) s.mode = TbPower::Performance;
+        if (scenario == Short) tick.blocked = 1;
+        if (scenario == Delayed) tick.blocked = 16;
+    } else if (s.pos == 4) {
+        s.busyPct = 0;
+        s.retired = s.submits;
+    }
+}
+void check(Case c, unsigned busy, unsigned follow, unsigned level, int mode = TbPower::Balanced) {
+    init(5);
+    s.mode = mode;
+    scenario = c;
+    load = busy;
+    s.onBlock = edge;
+    run();
+    assert(s.ticks[2].wait == follow && s.ticks[3].level == level);
+    if (c == Heavy) assert(s.ticks[3].wait == 16); // no recurring 6 ms timer
+}
+int main() {
+    check(Heavy, 100, 6, 5);
+    check(Heavy, 90, 6, 5, TbPower::Performance);
+    check(Heavy, 89, 6, 2);
+    check(Heavy, 76, 6, 2);
+    check(Heavy, 75, 6, 1);
+    check(Heavy, 100, 16, 1, TbPower::Saver);
+    check(Retired, 0, 16, 1);
+    check(Finished, 100, 6, 1);
+    check(Unknown, 100, 6, 1);
+    check(Unlocked, 100, 6, 5);
+    check(NoBcl, 100, 16, 1);
+    check(Forced, 100, 16, 3);
+    check(Hot, 100, 6, 1);
+    check(BadSample, 100, 6, 1);
+    check(Dark, 100, 250, 1);
+    check(Cancelled, 100, 6, 1);
+    check(ChangeMode, 100, 6, 1);
+    check(Short, 100, 6, 1);
+    check(Delayed, 100, 6, 1);
+}
+""")
+
+    def test_dark_queue_must_be_proven_idle(self):
+        replay(r"""
+enum Case { Quiet, StillBusy, Outstanding, Unknown, Changed, Forced, Hot, Invalid, Lit };
+Case scenario;
+void darkEdge() {
+    if (s.pos == 25) {
+        s.dark = scenario != Lit;
+        s.busyPct = scenario == StillBusy ? 100 : 0;
+        if (scenario == Outstanding || scenario == Changed) submit(scenario == Changed);
+        if (scenario == Unknown) s.unknown = true;
+        if (scenario == Forced || scenario == Hot || scenario == Invalid) gDcvsForceLevel = 6;
+        if (scenario == Hot) s.temp = 940;
+        if (scenario == Invalid) s.badTemp = true;
+    }
+    if (s.pos == 26) {
+        s.busyPct = 0;
+        s.retired = s.submits;
+        s.unknown = false;
+    }
+}
+int main() {
+    for (int m : {0, 1, 2}) {
+        for (Case c : {Quiet, StillBusy, Outstanding, Unknown, Changed, Forced, Hot, Invalid, Lit}) {
+            scenario = c;
+            init(32);
+            s.mode = m;
+            s.busyPct = 100;
+            s.onBlock = darkEdge;
+            run();
+            const auto &before = s.ticks[24], &first = s.ticks[25];
+            assert(before.level == (m == TbPower::Saver ? 8u : 12u) && before.render);
+            if (c == Quiet) {
+                assert(first.level == 1 && !first.smooth && !first.render && first.wait == 1000);
+            } else if (c == Forced) {
+                assert(first.level == 6 && first.wait == 16);
+            } else if (c == Invalid || c == Hot) {
+                assert(s.ticks[30].level == 1);
+            } else if (c == Lit) {
+                assert(first.level > 1 && first.render && first.wait != 1000);
+            } else {
+                assert(first.level > 1 && first.render && first.wait == 32);
+                assert(s.ticks[27].level == 1 && !s.ticks[27].render && s.ticks[27].wait == 1000);
+            }
+        }
+    }
+    init(4);
+    s.unknown = s.dark = true;
+    run();
+    assert(s.ticks[1].wait == 250 && !s.ticks[1].render);
+    for (unsigned pct : {1u, 2u, 3u, 20u}) {
+        init(32);
+        s.dark = true;
+        s.busyPct = pct;
+        run();
+        for (unsigned i = 1; i < 32; ++i)
+            assert(s.ticks[i].level == 1 && s.ticks[i].wait == (pct < 3 ? 1000u : 250u));
+    }
+}
+""")
+
+    def test_reset_rebases_the_busy_counter_and_rechecks_temperature(self):
+        replay(r"""
+int main() {
+    init(10);
+    s.busyPct = 100;
+    s.onBlock = [] {
+        if (s.pos == 5) { gGpuResetting = 1; discardDcvsHistory(); }
+        if (s.pos == 6) {
+            gGpuResetting = 0;
+            s.counter = 0;
+            s.busyPct = 0;
+            s.temp = 940;
+            restartDcvsSampling();
+        }
+    };
+    run();
+    assert(s.ticks[4].level > 1 && s.ticks[4].render);
+    assert(!s.ticks[6].render && s.ticks[6].wait == 6);
+    assert(s.ticks[7].level == 1 && !s.ticks[7].busy && !s.ticks[7].smooth);
+    assert(!gDcvsPeerThermal.sampleMach);
+}
+""")
+
+    def test_park_ack_and_restart_at_wait_registration(self):
+        replay(r"""
+int main() {
+    init(12);
+    s.busyPct = 100;
+    s.onBlock = [] {
+        if (s.pos == 5) tb710fu_a750_sleep_prepare();
+    };
+    s.onEnqueue = [] {
+        if (s.pos == 6) {
+            assert(gpuSleepCycle() == 1 && gGpuSleepAck == 1);
+            assert(!gDcvsActiveRender && !gDcvsSample.stamp && !gDcvsPeerThermal.sampleMach);
+            tb710fu_a750_sleep_resume();
+            tb710fu_a750_sleep_resume();
+            assert(gpuSleepCycle() == 2);
+            s.counter = 0;
+            s.busyPct = 0;
+        }
+        if (s.pos == 9) {
+            assert(gDcvsSample.stamp && !gDcvsBusy && !gDcvsActiveRender);
+            const unsigned before = s.stalls;
+            tb710fu_a750_sleep_prepare();
+            // No worker has run yet. The first cycle cannot acknowledge this one.
+            assert(gpuSleepCycle() == 3 && s.stalls == before + 20);
+        }
+        if (s.pos == 10) {
+            assert(gGpuSleepAck == 3);
+            tb710fu_a750_sleep_resume();
+        }
+    };
+    run();
+    assert(s.ticks[5].wait == 2000 && !s.ticks[5].blocked);
+    assert(s.ticks[6].wait == 6 && s.ticks[6].blocked == 6);
+    assert(!s.ticks[8].blocked && !s.ticks[9].blocked);
+    assert(gpuSleepCycle() == 4 && !gDcvsResample && s.temperatures >= 3);
+}
+""")
+
+    def test_cancel_during_park(self):
+        replay(r"""
+int main() {
+    init(10);
+    s.busyPct = 100;
+    s.onBlock = [] {
+        if (s.pos == 6) tb710fu_a750_sleep_prepare();
+    };
+    s.onVote = [](unsigned level) {
+        if (s.pos == 6 && level == 1) {
+            s.now += 1000;
+            tb710fu_a750_sleep_resume();
+            s.now += 1000; // the worker is still finishing its old tick
+            s.counter = 0;
+            s.busyPct = 0;
+        }
+    };
+    run();
+    assert(s.ticks[5].level > 1 && s.ticks[6].level == 1);
+    assert(!s.ticks[6].blocked && !s.ticks[6].render);
+    assert(!gGpuSleepAck);
+    assert(s.ticks[7].wait == 6 && !s.ticks[8].busy && !s.ticks[8].smooth);
+}
+""")
+
+
+if __name__ == "__main__":
+    unittest.main()

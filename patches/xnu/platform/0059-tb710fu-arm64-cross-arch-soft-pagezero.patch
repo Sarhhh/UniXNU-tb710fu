@@ -1,0 +1,139 @@
+--- a/osfmk/arm64/x86_64_compat.c
++++ b/osfmk/arm64/x86_64_compat.c
+@@ -40,9 +40,12 @@
+ 
+ 
+ bool
+-ml_satisfies_x86_64_requirements(ml_entitlement_check __unused check_ent)
++ml_satisfies_x86_64_requirements(ml_entitlement_check check_ent)
+ {
+-	/* Not supported. This cannot be a static inline function, because it's exported. */
+-	return false;
++	if (check_ent == NULL) {
++		return false;
++	}
++	return check_ent("com.apple.developer.cross-architecture-support") ||
++	       check_ent("com.apple.developer.cross-architecture-support-unmanaged");
+ }
+ 
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -1672,7 +1672,10 @@
+ {
+ 	return strcmp(entitlement, "com.apple.security.custom-x18-abi-toggle") == 0 ||
+ 	       strcmp(entitlement, "com.apple.private.custom-x18-abi") == 0 ||
+-	       strcmp(entitlement, "com.apple.private.uexc") == 0;
++	       strcmp(entitlement, "com.apple.private.uexc") == 0 ||
++	       strcmp(entitlement, "com.apple.developer.cross-architecture-support") == 0 ||
++	       strcmp(entitlement, "com.apple.developer.cross-architecture-support-unmanaged") == 0 ||
++	       strcmp(entitlement, "com.apple.private.4k-pages") == 0;
+ }
+ 
+ static bool
+@@ -1892,6 +1895,20 @@
+ 
+ 	obj = IOUserClient::copyClientEntitlementVnode(vnode, offset, entitlement);
+ 	if (!obj) {
++		if (vnode != NULL && entitlement != NULL &&
++		    tb710fu_is_custom_x18_entitlement(entitlement)) {
++			struct cs_blob *blob = csvnode_get_blob(vnode, offset);
++			if (blob != NULL) {
++				void *start = NULL;
++				size_t length = 0;
++				if (csblob_get_entitlements(blob, &start, &length) == 0 &&
++				    start != NULL && length > sizeof(CS_GenericBlob) &&
++				    tb710fu_xml_entitlement_true((const char *)start + sizeof(CS_GenericBlob),
++				        length - sizeof(CS_GenericBlob), entitlement)) {
++					return true;
++				}
++			}
++		}
+ 		return false;
+ 	}
+ 	obj->release();
+--- a/security/mac_vfs.c
++++ b/security/mac_vfs.c
+@@ -68,6 +68,65 @@
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <sys/kernel.h>
++#include <sys/codesign.h>
++#include <pexpert/pexpert.h>
++#include <string.h>
++
++static bool
++tb710fu_xml_ent_true(const char *xml, size_t xml_len, const char *key)
++{
++	if (xml == NULL || xml_len < 16 || key == NULL) {
++		return false;
++	}
++	size_t klen = strlen(key);
++	const char *end = xml + xml_len;
++	for (const char *p = xml; p + klen + 12 < end; p++) {
++		if (p[0] != '<' || p[1] != 'k' || p[2] != 'e' || p[3] != 'y' || p[4] != '>') {
++			continue;
++		}
++		const char *ks = p + 5;
++		if ((size_t)(end - ks) < klen + 6) {
++			break;
++		}
++		if (memcmp(ks, key, klen) != 0 || memcmp(ks + klen, "</key>", 6) != 0) {
++			continue;
++		}
++		const char *v = ks + klen + 6;
++		while (v < end && (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n')) {
++			v++;
++		}
++		if ((size_t)(end - v) >= 7 && memcmp(v, "<true/>", 7) == 0) {
++			return true;
++		}
++		return false;
++	}
++	return false;
++}
++
++static bool
++tb710fu_allow_adhoc_cross_arch_sig(struct cs_blob *cs_blob)
++{
++	uint32_t skip = 0;
++	if (!PE_parse_boot_argn("no-lc", &skip, sizeof(skip)) || skip == 0 ||
++	    cs_blob == NULL) {
++		return false;
++	}
++	if ((csblob_get_flags(cs_blob) & CS_ADHOC) == 0 ||
++	    csblob_get_teamid(cs_blob) != NULL) {
++		return false;
++	}
++	void *start = NULL;
++	size_t length = 0;
++	if (csblob_get_entitlements(cs_blob, &start, &length) != 0 ||
++	    start == NULL || length <= sizeof(CS_GenericBlob)) {
++		return false;
++	}
++	const char *xml = (const char *)start + sizeof(CS_GenericBlob);
++	size_t xml_len = length - sizeof(CS_GenericBlob);
++	return tb710fu_xml_ent_true(xml, xml_len, "com.apple.developer.cross-architecture-support") ||
++	       tb710fu_xml_ent_true(xml, xml_len, "com.apple.developer.cross-architecture-support-unmanaged") ||
++	       tb710fu_xml_ent_true(xml, xml_len, "com.apple.private.4k-pages");
++}
+ #include <sys/proc.h>
+ #include <sys/kauth.h>
+ 
+@@ -1338,6 +1397,17 @@
+ 	MAC_CHECK(vnode_check_signature, vp, mac_vnode_label(vp), cpu_type, cs_blob,
+ 	    cs_flags, signer_type, flags, platform, &fatal_failure_desc, &fatal_failure_desc_len);
+ 	VFS_KERNEL_DEBUG_END1(43, vp);
++
++	if (error != 0 && tb710fu_allow_adhoc_cross_arch_sig(cs_blob)) {
++		if (cs_flags != NULL) {
++			*cs_flags = (*cs_flags | CS_VALID | CS_ADHOC) & ~CS_KILL;
++		}
++		if (signer_type != NULL) {
++			*signer_type = CS_SIGNER_TYPE_UNKNOWN;
++		}
++		error = 0;
++		goto out;
++	}
+ 
+ 	if (fatal_failure_desc_len) {
+ 		// A fatal code signature validation failure occured, formulate a crash

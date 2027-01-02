@@ -214,16 +214,29 @@ struct GeniFake {
     uint8_t tx[4096];
     uint32_t tx_len;
     uint32_t tx_have;
-    uint8_t rx[4096];
+    uint8_t rx[4096 + 9];
     uint32_t rx_bytes;
     uint32_t rx_read;
     bool rx_last_burst;
     bool cts_asserted;
+    bool wait_for_rx;
+    bool stuck_cts;
+    uint32_t tx_starts;
+    uint32_t tx_cancels;
+    uint32_t pending_words;
+    uint32_t tick_ns;
     uint32_t reads;
     uint32_t writes;
 };
 
 static struct GeniFake gFake;
+
+/* Model a peer that stops after the first 12 TX bytes until its inbound
+ * data has drained. A second mode holds CTS off even with an empty RX FIFO. */
+static bool peerBlocked(const struct GeniFake *f)
+{
+    return f->stuck_cts || (f->wait_for_rx && f->rx_read != f->rx_bytes);
+}
 
 static uint32_t fakeRead(void *ctx, uint32_t offset)
 {
@@ -231,10 +244,16 @@ static uint32_t fakeRead(void *ctx, uint32_t offset)
     f->reads++;
     switch (offset) {
     case TB_GENI_TX_FIFO_STATUS:
+        if (peerBlocked(f)) return f->pending_words;
         return 0u; /* the fake transmitter drains every word immediately */
+    case TB_GENI_M_IRQ_STATUS:
+        if (peerBlocked(f)) return f->reg[offset / 4] & ~TB_M_CMD_DONE;
+        if (f->reg[offset / 4] & TB_M_CMD_DONE) f->reg[TB_GENI_STATUS / 4u] &= ~TB_M_GENI_CMD_ACTIVE;
+        return f->reg[offset / 4];
     case TB_GENI_RX_FIFO_STATUS: {
         const uint32_t left = f->rx_bytes - f->rx_read;
         uint32_t words = (left + 3u) / 4u;
+        if (f->wait_for_rx && words > 32u) return 32u;
         uint32_t status = words;
         if (f->rx_last_burst && words) {
             status |= 1u << 31; /* RX_LAST */
@@ -251,7 +270,7 @@ static uint32_t fakeRead(void *ctx, uint32_t offset)
         return word;
     }
     case TB_GENI_IOS:
-        return f->cts_asserted ? 0u : TB_IO2_DATA_IN; /* 0 bit = CTS asserted */
+        return f->cts_asserted && !peerBlocked(f) ? 0u : TB_IO2_DATA_IN;
     default:
         if (offset / 4u < FAKE_REGS) return f->reg[offset / 4u];
         return 0u;
@@ -266,11 +285,15 @@ static void fakeWrite(void *ctx, uint32_t offset, uint32_t value)
     case TB_GENI_TX_FIFO:
         for (unsigned b = 0; b < 4u && f->tx_have < f->tx_len && f->tx_have < sizeof f->tx; ++b)
             f->tx[f->tx_have++] = (uint8_t)(value >> (8u * b));
+        if (peerBlocked(f) && f->tx_have > 12u) ++f->pending_words;
         if (f->tx_have >= f->tx_len) f->reg[TB_GENI_M_IRQ_STATUS / 4] |= TB_M_CMD_DONE;
         return;
     case TB_GENI_M_CMD0:
         f->reg[offset / 4u] = value;
         if (((value >> 27) & 0x1fu) == TB_UART_START_TX) {
+            ++f->tx_starts;
+            f->pending_words = 0;
+            f->reg[TB_GENI_STATUS / 4u] |= TB_M_GENI_CMD_ACTIVE;
             f->tx_len = f->reg[TB_UART_TX_TRANS_LEN / 4u];
             f->tx_have = 0;
             f->reg[TB_GENI_M_IRQ_STATUS / 4] = 0;
@@ -292,7 +315,11 @@ static void fakeWrite(void *ctx, uint32_t offset, uint32_t value)
         f->reg[TB_GENI_S_IRQ_STATUS / 4u] &= ~value;
         return;
     case TB_GENI_M_CMD_CTRL:
-        if (value & TB_M_GENI_CMD_CANCEL) f->reg[TB_GENI_M_IRQ_STATUS / 4] |= TB_M_CMD_CANCEL;
+        if (value & TB_M_GENI_CMD_CANCEL) {
+            ++f->tx_cancels;
+            f->reg[TB_GENI_STATUS / 4u] &= ~TB_M_GENI_CMD_ACTIVE;
+            f->reg[TB_GENI_M_IRQ_STATUS / 4] |= TB_M_CMD_CANCEL;
+        }
         if (value & TB_M_GENI_CMD_ABORT) f->reg[TB_GENI_M_IRQ_STATUS / 4] |= TB_M_CMD_ABORT;
         return;
     default:
@@ -303,9 +330,9 @@ static void fakeWrite(void *ctx, uint32_t offset, uint32_t value)
 
 static uint64_t fakeNow(void *ctx)
 {
-    (void)ctx;
     static uint64_t ticks;
-    ticks += 1000u; /* every poll advances 1 us, so the bounded loops always terminate */
+    const struct GeniFake *f = ctx;
+    ticks += f->tick_ns ? f->tick_ns : 1000u;
     return ticks;
 }
 
@@ -383,6 +410,91 @@ static void testGeniProbe(void)
     CHECK_EQ(tb_bt_geni_probe(&geni, &kFakeOps), TB_BT_GENI_OK);
     CHECK_EQ(geni.proto, TB_FW_REV_PROTOCOL_INVALID);
     CHECK_EQ(tb_bt_geni_config(&geni), TB_BT_GENI_ERROR);
+}
+
+static void setupDuplex(TbBtGeni *geni, uint32_t depth, uint32_t n)
+{
+    resetFake(&gFake);
+    gFake.reg[TB_GENI_HW_PARAM_0 / 4] = (32u << 24) | (depth << 16);
+    gFake.reg[TB_GENI_HW_PARAM_1 / 4] = 32u << 16;
+    gFake.cts_asserted = true;
+    gFake.tick_ns = 1000000u;
+    memset(geni, 0, sizeof *geni);
+    CHECK_EQ(tb_bt_geni_probe(geni, &kFakeOps), TB_BT_GENI_OK);
+    CHECK_EQ(tb_bt_geni_config(geni), TB_BT_GENI_OK);
+    CHECK_EQ(tb_bt_geni_set_flow(geni, true), TB_BT_GENI_OK);
+    gFake.wait_for_rx = true;
+    gFake.rx_last_burst = true;
+    gFake.rx_bytes = n;
+    for (uint32_t i = 0; i < n; ++i) gFake.rx[i] = (uint8_t)(i ^ 0xfcu);
+}
+
+static void testGeniDuplex(void)
+{
+    section("geni duplex SCO and bounded flow control");
+    uint8_t frame[124] = {TB_BT_H4_SCO, 5, 0, 120};
+    for (unsigned i = 4; i < sizeof frame; ++i) frame[i] = (uint8_t)i;
+    TbBtGeni geni;
+    /* With 32 words, 28 words are left waiting for CMD_DONE. With 16
+     * words, the writer needs FIFO space before it can finish queuing. */
+    for (unsigned depth = 32; depth >= 16; depth /= 2) {
+        setupDuplex(&geni, depth, 123);
+        CHECK(!tb_bt_geni_cts(&geni));
+        TbBtGeniRx rx = {0};
+        int rc = tb_bt_geni_write_duplex(&geni, frame, sizeof frame, &rx);
+        CHECK_EQ(rc, sizeof frame);
+        CHECK_EQ(rx.len, gFake.rx_bytes);
+        CHECK_EQ(gFake.rx_read, gFake.rx_bytes);
+        CHECK(memcmp(rx.bytes, gFake.rx, gFake.rx_bytes) == 0);
+        CHECK_EQ(gFake.pending_words, depth == 32 ? 28u : 16u);
+        CHECK(tb_bt_geni_cts(&geni));
+        CHECK_EQ(gFake.tx_starts, 1u);
+        CHECK_EQ(gFake.tx_cancels, 0u);
+        CHECK_EQ(gFake.tx_have, sizeof frame);
+        CHECK(memcmp(gFake.tx, frame, sizeof frame) == 0);
+        CHECK_EQ(geni.tx_packets, 1u);
+        CHECK_EQ(geni.rx_words, 31u);
+        CHECK_EQ(geni.errors, 0u);
+        CHECK_EQ(gFake.reg[TB_UART_TX_TRANS_CFG / 4] & TB_UART_CTS_MASK, 0u);
+    }
+
+    /* A real stall must time out once, without losing the data read while
+     * waiting, re-sending a prefix or overriding CTS. */
+    TbBtGeniRx rx = {0};
+    setupDuplex(&geni, 32, 125);
+    gFake.stuck_cts = true;
+    CHECK_EQ(tb_bt_geni_write_duplex(&geni, frame, sizeof frame, &rx), TB_BT_GENI_TIMEOUT);
+    CHECK_EQ(geni.errors, 1u);
+    CHECK_EQ(geni.tx_packets, 0u);
+    CHECK_EQ(gFake.tx_cancels, 1u);
+    CHECK_EQ(gFake.tx_starts, 1u);
+    CHECK_EQ(gFake.reg[TB_UART_TX_TRANS_CFG / 4] & TB_UART_CTS_MASK, 0u);
+    CHECK_EQ(rx.len, 125u);
+    CHECK(memcmp(rx.bytes, gFake.rx, rx.len) == 0);
+    CHECK_EQ(tb_bt_geni_write_duplex(&geni, frame, sizeof frame, &rx), TB_BT_GENI_ARGUMENT);
+    CHECK_EQ(gFake.tx_starts, 1u);
+
+    /* More than one TX chunk of RX, including a partial final word. */
+    setupDuplex(&geni, 16, sizeof gFake.rx);
+    rx.len = 0;
+    CHECK_EQ(tb_bt_geni_write_duplex(&geni, frame, sizeof frame, &rx), TB_BT_GENI_TIMEOUT);
+    CHECK_EQ(rx.len, sizeof rx.bytes);
+    CHECK_EQ(gFake.rx_read, sizeof rx.bytes);
+    CHECK(memcmp(rx.bytes, gFake.rx, sizeof rx.bytes) == 0);
+    uint8_t tail[12];
+    uint32_t n = 0;
+    CHECK_EQ(tb_bt_geni_read(&geni, tail, sizeof tail, &n), TB_BT_GENI_OK);
+    CHECK_EQ(n, 9u);
+    CHECK(memcmp(tail, gFake.rx + sizeof rx.bytes, 9) == 0);
+    CHECK_EQ(gFake.tx_cancels, 1u);
+
+    /* Boot and IBS writes have their own RX consumers. */
+    setupDuplex(&geni, 32, 7);
+    gFake.wait_for_rx = false;
+    CHECK_EQ(tb_bt_geni_write(&geni, frame, sizeof frame), sizeof frame);
+    CHECK_EQ(tb_bt_geni_write_ignore_cts(&geni, frame, 1), 1);
+    CHECK_EQ(gFake.rx_read, 0u);
+    CHECK_EQ(gFake.reg[TB_UART_TX_TRANS_CFG / 4] & TB_UART_CTS_MASK, 0u);
 }
 
 static void testGeniWriteRead(void)
@@ -1064,6 +1176,7 @@ int main(void)
     testClockProgram();
     testGeniProbe();
     testGeniWriteRead();
+    testGeniDuplex();
     testHciPackets();
     testHciParseReply();
     testHciParser();

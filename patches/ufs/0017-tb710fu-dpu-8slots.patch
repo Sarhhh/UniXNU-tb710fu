@@ -1,24 +1,51 @@
-Subject: [PATCH] Expand DPU SMMU scanout window from 4 to 8 slots for UBWC 4.0 companions
+Subject: [PATCH] Expand DPU SMMU scanout window to 16 slots with HUPCF isolation and tail guard pages
 
-Each linear WindowServer IOSurface occupies one of slots 0..3
-(0x10000000..0x18000000, 32 MiB each). Expanding kDpuSlots from 4 to 8 adds
-four dedicated 32 MiB companion slots 4..7 (0x18000000..0x20000000) so the
-SM8650 DPU can scan out UBWC 4.0 companion surfaces directly alongside the
-existing linear slots without evicting them or reallocating tables.
+Keep the internal linear (0..3) and UBWC (4..7) slots unchanged. Reserve
+8..10 for direct external scanout, 11 and 13 for alternating staged frames,
+and 12 for test bars. Leave slots 14..15 free. Each slot spans 32 MiB.
 
-All 128 L3 tables (indices 128..255) remain inside L1[0] (0..1 GiB) and
-dpuEnable() dynamically sizes the contiguous table buffer to
-(2 + kDpuSlots * kDpuSlotTables) * 4096 = 520 KiB.
+Set CBn_SCTLR.HUPCF so one SSPP fault does not block unrelated TLB hits.
+Validate the whole map before replacing live PTEs and repeat its last page
+for at most 256 KiB of speculative fetch. An unmap clears the guard too.
 diff --git a/NativeUfs.cpp b/NativeUfs.cpp
-index 44c9a0f..e9b4a1c 100644
 --- a/NativeUfs.cpp
 +++ b/NativeUfs.cpp
-@@ -306,7 +306,7 @@ extern "C" volatile uint32_t native_ufs_dpu_smmu[24];
+@@ -310,7 +310,7 @@ extern "C" volatile uint32_t native_ufs_dpu_smmu[24];
  extern "C" volatile uint32_t native_ufs_dpu_state;
  extern "C" volatile uint32_t native_ufs_dpu_check[8];
  // The display bank's stage 1 table: L1, then L2 for the first GiB, then kDpuSlots * kDpuSlotTables L3 tables (one per 2 MiB of a slot).
 -constexpr uint32_t kDpuWindow = 0x10000000U, kDpuSlots = 4, kDpuSlotBytes = 32U << 20, kDpuSlotTables = kDpuSlotBytes >> 21;
-+constexpr uint32_t kDpuWindow = 0x10000000U, kDpuSlots = 8, kDpuSlotBytes = 32U << 20, kDpuSlotTables = kDpuSlotBytes >> 21;
++constexpr uint32_t kDpuWindow = 0x10000000U, kDpuSlots = 16, kDpuSlotBytes = 32U << 20, kDpuSlotTables = kDpuSlotBytes >> 21;
  static uint64_t *gDpuTables;
  static uintptr_t gDpuCb;
  static IOLock *gDpuLock;
+@@ -377,7 +377,7 @@ static void dpuEnable (uintptr_t smmu, uintptr_t cb, uint32_t bank, uint32_t old
+   };
+   if (c[0] != static_cast<uint32_t> (pa) || c[1] != (32U | (1U << 23))) {undo (0xdead0003U); return;}   // the bank ignores our writes
+   if (!dpuTlbFlush (cb)) {undo (0xdead0004U); return;}
+-  write32 (cb, 0x0, 1U | (1U << 5) | (1U << 6));      // SCTLR: M, CFRE, CFIE; a fault terminates instead of stalling the display
++  write32 (cb, 0x0, 1U | (1U << 5) | (1U << 6) | (1U << 8)); // SCTLR: M, CFRE, CFIE, HUPCF; fault terminates without blocking valid hits
+   __asm__ volatile ("dsb sy; isb" ::: "memory");
+   // No check translation here (i563: IDR0 bit 26 ATOSNS, the SMMU has no ATOS), so watch the display's own fetches for 50 ms (6 frames
+   // at 120 Hz) and turn translation off again at the first fault.
+@@ -1723,13 +1723,17 @@ extern "C" uint32_t native_ufs_dpu_live (unsigned reg)
+ // Points slot (0 .. kDpuSlots-1) of the display's window at count 4 KiB pages and returns the slot's address for the display, 0 when
+ // translation is off or the pages do not fit. The caller makes sure the display is not fetching from the slot while it changes.
+ extern "C" uint32_t native_ufs_dpu_map (unsigned slot, const uint64_t *pages, unsigned count)
+ {
+-  if (!gDpuTables || slot >= kDpuSlots || count > kDpuSlotBytes / 4096) return 0;
++  if (!gDpuTables || slot >= kDpuSlots || count > kDpuSlotBytes / 4096 || (count && !pages)) return 0;
+   uint64_t *l3 = gDpuTables + 1024 + static_cast<size_t> (slot) * kDpuSlotTables * 512;
+   const uint64_t attrs = (1ULL << 10) | (1ULL << 6);
++  for (unsigned i = 0; i < count; ++i) {
++    if (pages[i] & 0xfff) return 0;
++  }
++  const uint64_t guardPte = count ? (pages[count - 1] | attrs | 3) : 0;
++  const unsigned guardEnd = count ? (count + 64U < kDpuSlotTables * 512 ? count + 64U : kDpuSlotTables * 512) : 0;
+   for (unsigned i = 0; i < kDpuSlotTables * 512; ++i) {
+-    if (i < count && (pages[i] & 0xfff)) return 0;
+-    l3[i] = i < count ? (pages[i] | attrs | 3) : 0;
++    l3[i] = i < count ? (pages[i] | attrs | 3) : (i < guardEnd ? guardPte : 0);
+   }
+   dpuClean (l3, kDpuSlotTables * 4096);
+   IOLockLock (gDpuLock);

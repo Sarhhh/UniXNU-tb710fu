@@ -46,9 +46,95 @@ static void reopenMidFrame() {
 
 #include "tb710fu_bt_extended.inc"
 
+static void synchronousAudio() {
+    using Bytes = std::vector<uint8_t>;
+    Tb710fuBtVscShim s = {};
+    auto provide = [&](const Bytes &packet) {
+        wire = packet;
+        pos = 0;
+        limit = wire.size();
+    };
+    auto receive = [&](const Bytes &packet) {
+        for (auto b : packet) assert(s.receiveByte(b));
+    };
+    auto expect = [&](const Bytes &packet) {
+        assert(s.rxLen == packet.size());
+        for (size_t i = 0; i < packet.size(); ++i)
+            assert(s.rxBuf[(s.rxHead+i)%sizeof(s.rxBuf)] == packet[i]);
+        s.drainRx([](const uint8_t *, size_t n) { return n; });
+    };
+    const uint8_t ops[] = {7, 0x28, 0x29, 0x3d, 0x3e};
+    const uint8_t sizes[] = {4, 17, 21, 59, 63};
+    for (size_t i = 0; i < sizeof(ops); ++i) {
+        Bytes cmd{1, ops[i], 4, sizes[i]};
+        cmd.resize(4 + sizes[i]);
+        provide(cmd);
+        // Default path must carry the actual connection request unchanged.
+        for (limit=1; limit<wire.size(); ++limit) assert(!s.pullFrame(take));
+        assert(s.pullFrame(take) == 1 && s.txHave == cmd.size());
+        assert(!memcmp(s.txBuf, cmd.data(), cmd.size()));
+        s.consumeForwarded();
+        provide(cmd);
+        assert(s.pullFrame(take, true) == 2 && pos == limit && !s.txHave);
+        expect({4, 15, 4, 0x0c, 1, ops[i], 4});
+    }
+    assert(s.sco.setup == 5 && s.sco.blocked == 5);
+    Bytes setup{1, 0x28, 4, 17};
+    setup.resize(21);
+    const Bytes cs{4, 15, 4, 0x0c, 1, 0x28, 4};
+    // Hold the synthetic status until the incoming event is complete.
+    receive({4, 0x10, 1});
+    provide(setup);
+    assert(!s.pullFrame(take, true) && s.txHave == 21);
+    receive({2});
+    assert(s.pullFrame(take, true) == 2);
+    Bytes response{4, 0x10, 1, 2};
+    response.insert(response.end(), cs.begin(), cs.end());
+    expect(response);
+    assert(s.sco.hw_error == 1);
+    Bytes full(sizeof(s.rxBuf)-6, 0xbb);
+    assert(s.enqueueRx(full.data(), full.size()));
+    provide(setup);
+    assert(!s.pullFrame(take, true) && s.txHave == 21 && s.sco.blocked == 6);
+    expect(full);
+    assert(s.pullFrame(take, true) == 2 && !s.pullFrame(take, true));
+    expect(cs);
+    Bytes link{4, 0x2c, 17, 0, 5, 0};
+    link.resize(20);
+    link[12] = 2;
+    receive(link);
+    expect(link);
+    link[3] = 0x1f;
+    receive(link);
+    expect(link);
+    receive(cs);
+    expect(cs);
+    assert(s.sco.linked == 1 && s.sco.rejected == 2 && s.sco.blocked == 7);
+    // Existing audio, ACL, ISO, Disconnect, Reject and Reset still pass.
+    Bytes sco{3, 5, 0, 120};
+    while (sco.size() < 124) sco.push_back(uint8_t(sco.size() + 0xf0));
+    for (const auto &frame : {sco, Bytes{2, 4, 0x20, 3, 0, 0xfd, 0xfe, 0xfc},
+                              Bytes{5, 1, 0, 2, 0, 3, 4}, Bytes{1, 6, 4, 3, 5, 0, 19},
+                              Bytes{1, 0x2a, 4, 7, 1, 2, 3, 4, 5, 6, 13}, Bytes{1, 3, 12, 0}}) {
+        provide(frame);
+        assert(s.pullFrame(take, true) == 1 && s.txHave == frame.size());
+        assert(!memcmp(s.txBuf, frame.data(), frame.size()));
+        s.consumeForwarded(true, 124);
+    }
+    provide(sco);
+    assert(s.pullFrame(take) == 1);
+    s.consumeForwarded(false, 124);
+    assert(!s.pullFrame(take)); // Never replay a prefix on failure.
+    receive(sco);
+    expect(sco);
+    s.changeTtySession();
+    assert(s.sco.tx == 1 && s.sco.rx == 1 && s.sco.overlap == 1 && s.sco.tx_fail == 1);
+}
+
 int main() {
     extendedDiscovery();
     reopenMidFrame();
+    synchronousAudio();
     assert(Tb710fuBtVscShim::commandWritten(4, 4));
     assert(!Tb710fuBtVscShim::commandWritten(0, 4));
     assert(!Tb710fuBtVscShim::commandWritten(-1, 4));

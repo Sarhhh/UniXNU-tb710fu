@@ -18,7 +18,7 @@
   },
   "native_metal": {
     "repository": "UniXNU/NativeMetal",
-    "commit": "7b8620cbd28a257d87d67d1ce3298dd4ad7f8911",
+    "commit": "2ff51c48d99817a3ae586108388e8a3af4cd219b",
     "branch": "main",
     "submodule_path": "external/NativeMetal"
   },

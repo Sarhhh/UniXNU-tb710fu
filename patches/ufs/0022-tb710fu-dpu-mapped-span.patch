@@ -1,0 +1,60 @@
+Subject: [PATCH] dpu: clean only the live and retired scanout descriptors
+Origin-Commit: UniXNU/ShengUfs@6f269e023aba97b9bb88d6904493bf62ea561a5b
+Upstream-Ref: UniXNU/ShengUfs@8f7ea0f20edef952a62233275c2e1ac659f281e2
+
+Backport slot length accounting and preflight only. Preserve the eight
+32 MiB windows, existing 4 KiB descriptor layout and full-bank TLB sync.
+The table is zeroed before publication. Validate all input before exposing
+any changes, and clear the previous tail while holding the existing lock.
+
+diff --git a/NativeUfs.cpp b/NativeUfs.cpp
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -313,4 +313,5 @@
+ constexpr uint32_t kDpuWindow = 0x10000000U, kDpuSlots = 8, kDpuSlotBytes = 32U << 20, kDpuSlotTables = kDpuSlotBytes >> 21;
+ static uint64_t *gDpuTables;
++static uint32_t gDpuSlotPages[kDpuSlots];
+ static uintptr_t gDpuCb;
+ static IOLock *gDpuLock;
+@@ -393,4 +394,5 @@
+     undo (0xdead0005U); return;
+   }
++  bzero (gDpuSlotPages, sizeof (gDpuSlotPages));
+   gDpuTables = l1; gDpuCb = cb;
+   native_ufs_dpu_state = 0x80000000U | bank;
+@@ -1725,15 +1727,28 @@
+ extern "C" uint32_t native_ufs_dpu_map (unsigned slot, const uint64_t *pages, unsigned count)
+ {
+-  if (!gDpuTables || slot >= kDpuSlots || count > kDpuSlotBytes / 4096) return 0;
++  if (!gDpuTables || !gDpuLock || !gDpuCb || slot >= kDpuSlots || count > kDpuSlotBytes / 4096) return 0;
++  if (count && !pages) return 0;
+   uint64_t *l3 = gDpuTables + 1024 + static_cast<size_t> (slot) * kDpuSlotTables * 512;
+   const uint64_t attrs = (1ULL << 10) | (1ULL << 6);
+-  for (unsigned i = 0; i < kDpuSlotTables * 512; ++i) {
+-    if (i < count && (pages[i] & 0xfff)) return 0;
+-    l3[i] = i < count ? (pages[i] | attrs | 3) : 0;
+-  }
+-  dpuClean (l3, kDpuSlotTables * 4096);
++  for (unsigned i = 0; i < count; ++i) {
++    if (!pages[i] || (pages[i] & 0xfffULL)) return 0;
++  }
+   IOLockLock (gDpuLock);
++  const uint32_t prevPages = gDpuSlotPages[slot];
++  const uint32_t touchPages = count > prevPages ? count : prevPages;
++  for (unsigned i = 0; i < count; ++i) {
++    l3[i] = pages[i] | attrs | 3ULL;
++  }
++  for (unsigned i = count; i < prevPages; ++i) {
++    l3[i] = 0;
++  }
++  if (touchPages) {
++    dpuClean (l3, static_cast<size_t> (touchPages) * sizeof (uint64_t));
++  }
++  const uint32_t iova = kDpuWindow + slot * kDpuSlotBytes;
+   const bool synced = dpuTlbFlush (gDpuCb);
++  // Track what was published even if the caller has to retry the TLB sync.
++  gDpuSlotPages[slot] = count;
+   IOLockUnlock (gDpuLock);
+-  return synced ? kDpuWindow + slot * kDpuSlotBytes : 0;
++  return synced ? iova : 0;
+ }

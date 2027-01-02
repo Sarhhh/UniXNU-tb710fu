@@ -356,6 +356,7 @@ static bool selectPipeClock(volatile uint32_t *qs, bool superspeed)
     return (config & (selection | disable)) == wanted;
 }
 
+#include "Tb710fuOtgDetach.h"
 #include "Tb710fuUsb3Phy.h"
 #include "Tb710fuDp.h"
 
@@ -442,7 +443,9 @@ bool switchDwc3Role(bool host)
         // Clear UX_EXIT_PX (bit 27) and SUSPHY (bit 17) before PHY init per Linux dwc3_ss_phy_setup.
         gbl.va[0x2c0 / 4] = gbl.va[0x2c0 / 4] & ~((1u << 27) | (1u << 17));
         barrier();
-        (void)Usb3Phy::start(qs, usb3Mode == 2, usb3Mode == 5);
+        /* Latch USB3+DP combo mode in QMP DP_COM during COM_SW_RESET on default mode 8 too,
+         * so later DP Alt-Mode bring-up on a USB3+HDMI dock does not need to hot-flip PHY_MODE_CTRL. */
+        (void)Usb3Phy::start(qs, usb3Mode == 2, usb3Mode == 5 || (usb3Mode == 8 && !DpCtrl::gDp.disabled));
     }
     if (!host && Usb3Phy::state.suspendAfterStart) {
         // Undo the host setting while PIPE is still selected, before CDC clock recovery.
@@ -1093,7 +1096,7 @@ static int gRoleWanted = kRoleDevice;
 static int gRoleApplied = kRoleDevice;
 // Only valid UCSI reports set this, under gRoleLock. A missing report or a
 // peripheral that has not enumerated yet is not a cable disconnect.
-static bool gCableDetached = false;
+static OtgDetach::Cable gCable = {};
 static int gOtgStage = 0;
 static uint32_t gLastUcsiStatus = 0;
 static Tb710fuUsbHostNub *gHostNub = nullptr;
@@ -1400,15 +1403,12 @@ static OtgRole enterHostMode()
     return hostStartFailed(-20, true, true);
 }
 
-static bool waitForPortDisconnect(volatile uint32_t *op)
+static bool waitForPortDisconnect(volatile uint32_t *op, bool unplug)
 {
-    constexpr uint32_t connectedOrReset = 1u | (1u << 4) | (1u << 31);
-    unsigned quiet = 0;
+    OtgDetach::Window window = {};
     for (unsigned poll = 0; poll < 150; ++poll) {
-        const uint32_t usb2 = op[0x400 / 4];
-        const uint32_t usb3 = op[0x410 / 4];
-        if ((usb2 & connectedOrReset) || (usb3 & 1u)) quiet = 0;
-        else if (++quiet >= 11) return true;
+        if (window.observe(op[0x400 / 4], op[0x410 / 4], unplug)) return true;
+        if (unplug && !window.samples) return false;
         IOSleep(10);
     }
     return false;
@@ -1454,7 +1454,7 @@ static bool terminateAndWaitForDetach(IOService *service, const char *label)
     return false;
 }
 
-static int leaveHostMode()
+static int leaveHostMode(bool unplug, unsigned epoch)
 {
     if (!gHostNub || !gHostCtrl || !gXhciRegs.va) return -30;
     const unsigned capLen = gXhciRegs.va[0] & 0xffu;
@@ -1462,12 +1462,23 @@ static int leaveHostMode()
     volatile uint32_t *op = gXhciRegs.va + capLen / 4;
     printf("TB710FU OTG: leave begin cmd=%08x sts=%08x ports=%08x/%08x\n",
            op[0], op[1], op[0x400 / 4], op[0x410 / 4]);
-    const bool disconnected = waitForPortDisconnect(op);
+    // Do not publish Device until the debounced unplug commits. The port
+    // manager can still cancel this handoff, including detach/attach/detach.
+    if (!waitForPortDisconnect(op, unplug) || !DpCtrl::parkForUsb()) {
+        IOSleep(50);
+        return 20; // still Host; no termination, no resets, retry after DP drains
+    }
     IOLockLock(gRoleLock);
-    const bool stillWanted = gRoleWanted == kRoleDevice;
+    const bool wanted = unplug ? gRoleWanted == kRoleHost && gCable.stillOut(epoch)
+                               : gRoleWanted == kRoleDevice && gCable.epoch == epoch;
+    const bool commit = wanted && OtgDetach::quiet(op[0x400 / 4], op[0x410 / 4], unplug);
+    if (commit && unplug) gRoleWanted = kRoleDevice;
     IOLockUnlock(gRoleLock);
-    if (!stillWanted) return 20;
-    if (!disconnected) return -31;
+    if (!commit) {
+        DpCtrl::resumeAfterUsb();
+        return 20;
+    }
+    if (unplug) printf("TB710FU OTG: confirmed USB3 detach, releasing lane selection\n");
     if (!terminateAndWaitForDetach(gHostCtrl, "xhci")) return -32;
     Tb710fuUsbHostNub::route(nullptr);
     printf("TB710FU OTG: IRQ route drained\n");
@@ -1485,18 +1496,6 @@ static int leaveHostMode()
            gXhciMeta->getInstanceCount());
     IOSleep(250);
     return restoreDevice(true, true);
-}
-
-// Keep the USB2 hot-swap path. A running QMP, however, has latched a specific
-// Type-C lane selection. Release it during a confirmed idle interval so the
-// next attachment goes through orientation() before PHY start.
-static bool idleSuperSpeedHost(bool detached, uint32_t p1, uint32_t p2)
-{
-    constexpr uint32_t busy = 1u | (1u << 4) | (1u << 31); // CCS, PR, WPR
-    // Both v8 and v9 report 0x0e0002b0 (RxDetect with PR) on the
-    // disconnected SS companion. Require UCSI unplug and CCS=PED=0.
-    const bool emptyRxDetect = (p2 & 0x800001e3u) == (5u << 5);
-    return detached && !(p1 & (busy | 2u)) && emptyRxDetect;
 }
 
 // v19 hardware: U3 entry before the first EP0 doorbell bypasses regWrite32
@@ -1517,7 +1516,7 @@ static constexpr uint32_t kSsEnumTraceTicks = 500;
 static constexpr uint32_t kSsEnumBudgetTicks = 15000;
 // A failed attempt rings slot 1 once; a successful one >= 10 times (v19).
 static constexpr uint32_t kSsEnumDoneDb = 4;
-static constexpr uint32_t kSsMaxResumes = 16;
+static constexpr uint32_t kSsMaxResumes = 64;
 static constexpr uint32_t kSsResumeGapTicks = 20;
 
 static void otgWorker(void *, wait_result_t)
@@ -1533,7 +1532,7 @@ static void otgWorker(void *, wait_result_t)
     for (;;) {
         IOLockLock(gRoleLock);
         uint32_t telemetryTicks = 0;
-        unsigned idleSamples = 0;
+        bool unplug = false;
         unsigned samples = 0;
         unsigned enumerationTicks = 0;
         uint32_t enumerationStates = 0, enumerationChanges = 0, maxErrors = 0;
@@ -1541,7 +1540,8 @@ static void otgWorker(void *, wait_result_t)
         uint32_t firstDbPort = 0, firstDbTick = 0, firstSuspendTick = 0;
         uint32_t resumeTick = 0, lastResumeTick = 0, resumeCount = 0;
         uint32_t enumerationTick = 0, prevPls = 0;
-        bool ssEnumerated = false;
+        bool ssSeen = false;
+        bool usb2Logged = false;
         uint32_t states = 0;
         uint32_t events = 0;
         while (gRoleWanted == gRoleApplied) {
@@ -1549,8 +1549,8 @@ static void otgWorker(void *, wait_result_t)
             const bool host = gRoleApplied == kRoleHost;
             // Capture short Polling/Recovery states missed by 2 s snapshots.
             // No register writes or logging from the interrupt handler.
-            const bool trace = host && Usb3Phy::state.ready && !gCableDetached && samples < 200;
-            const bool enumerating = host && enumerationTicks && !gCableDetached;
+            const bool trace = host && Usb3Phy::state.ready && !gCable.detached && samples < 200;
+            const bool enumerating = host && enumerationTicks && !gCable.detached;
             const uint32_t intervalMs = enumerating ? 1u : (trace ? 10u : (host ? 500u : 2000u));
             clock_interval_to_deadline(intervalMs, kMillisecondScale, &deadline);
             IOLockSleepDeadline(gRoleLock, &gRoleWanted, deadline, THREAD_UNINT);
@@ -1559,30 +1559,40 @@ static void otgWorker(void *, wait_result_t)
                     const uint32_t cap = gXhciRegs.va[0] & 0xffu;
                     const volatile uint32_t *op = gXhciRegs.va + cap / 4;
                     const uint32_t p1 = op[0x400 / 4], p2 = op[0x410 / 4];
-                    if (idleSuperSpeedHost(gCableDetached, p1, p2)) {
-                        if (++idleSamples >= 2) {
-                            printf("TB710FU OTG: unplugged, releasing USB3 lane selection\n");
-                            gRoleWanted = kRoleDevice;
-                            break;
-                        }
-                    } else {
-                        idleSamples = 0;
+                    if (gCable.detached && OtgDetach::quiet(p1, p2, true)) {
+                        unplug = true;
+                        break;
                     }
-                    // v16 saw the first descriptor fail ~200 ms after CCS. Sample the
-                    // next 500 ticks (mode 8: until enumerated, at most kSsEnumBudgetTicks)
-                    // without touching interrupt or transfer rings.
-                    if (gCableDetached) {
+                    // Decouple USB2 (p1) and USB3 (p2) attachment so a dual-speed USB-C hub
+                    // bringing up its USB2 hub first never skips SS U3-resume protection on p2.
+                    if (gCable.detached) {
                         __atomic_store_n(&gSsGuard, 0u, __ATOMIC_RELEASE);
                         enumerationTicks = 0;
-                        ssEnumerated = false;
-                    } else if (Usb3Phy::state.guardEnumeration && ssEnumerated && !enumerating &&
-                               ((p2 >> 5) & 15u) == 3u) {
-                        // Match USB2 Port 1 behavior: keep an enumerated SS device in U0 so
-                        // post-enumeration SCSI INQUIRY/MODE_SENSE and fskit mount never hit
-                        // a 10 s U3 wake timeout.
-                        (void)resumeEarlySs(gXhciRegs.va + (cap + 0x410u) / 4u);
+                        ssSeen = false;
+                        usb2Logged = false;
+                    } else {
+                        if (!(p2 & 1u)) {
+                            ssSeen = false;
+                        } else if (!ssSeen) {
+                            ssSeen = true;
+                            initialDb = __atomic_load_n(&gDb1Count, __ATOMIC_RELAXED);
+                            initialIrq = __atomic_load_n(&gOtgIrqCount, __ATOMIC_RELAXED);
+                            __atomic_store_n(&gSsBlocked, 0u, __ATOMIC_RELAXED);
+                            __atomic_store_n(&gSsGuard, Usb3Phy::state.guardEnumeration ? 1u : 0u, __ATOMIC_RELEASE);
+                            enumerationTicks = Usb3Phy::state.guardEnumeration ? kSsEnumBudgetTicks
+                                                                               : kSsEnumTraceTicks;
+                            enumerationTick = prevPls = 0;
+                            resumeTick = lastResumeTick = resumeCount = 0;
+                            printf("TB710FU OTG: SS port connected p1=%08x p2=%08x -> arming guard=%u\n",
+                                   p1, p2, Usb3Phy::state.guardEnumeration ? 1u : 0u);
+                        } else if (Usb3Phy::state.guardEnumeration && !enumerating &&
+                                   ((p2 >> 5) & 15u) == 3u) {
+                            // Keep an active SS port/hub in U0 so post-enumeration SCSI/hub I/O
+                            // never stalls on a U3 wake timeout.
+                            (void)resumeEarlySs(gXhciRegs.va + (cap + 0x410u) / 4u);
+                        }
                     }
-                    if (enumerating && !gCableDetached) {
+                    if (enumerating && !gCable.detached) {
                         enumerationStates |= 1u << ((p2 >> 5) & 15u);
                         enumerationChanges |= p2 & 0x00fe0000u;
                         const uint32_t errors = op[0x418 / 4] & 0xffffu;
@@ -1591,31 +1601,30 @@ static void otgWorker(void *, wait_result_t)
                         const uint32_t dbDelta = db - initialDb;
                         const uint32_t tick = ++enumerationTick;
                         const uint32_t pls = (p2 >> 5) & 15u;
-                        const bool suspendEdge = pls == 3u && prevPls != 3u;
+                        const bool suspendWake = pls == 3u &&
+                            (prevPls != 3u || (resumeCount > 0u && tick - lastResumeTick >= 100u));
                         prevPls = pls;
                         if (db != initialDb && firstDbTick == 0) {
                             firstDbTick = tick;
                             firstDbPort = p2;
                         }
-                        if (!firstSuspendTick && ((p2 >> 5) & 15u) == 3u)
+                        if (!firstSuspendTick && pls == 3u)
                             firstSuspendTick = tick;
-                        // A failed attempt is retried by AppleUSBHostPort (new Address
-                        // Device) and hits the same early U3. Keep resuming until the
-                        // device has enumerated (several EP0 doorbells), rate-limited.
-                        // Edge-triggered so a port Apple keeps suspended between attempts
-                        // does not consume the budget.
-                        if (Usb3Phy::state.guardEnumeration && dbDelta < kSsEnumDoneDb &&
-                            resumeCount < kSsMaxResumes && suspendEdge &&
+                        // Resume any U3 entry during the enumeration window regardless of Slot 1
+                        // doorbell activity (a dual-speed hub rings Slot 1 for USB2 while USB3
+                        // enumerates on Slot 2).
+                        if (Usb3Phy::state.guardEnumeration &&
+                            resumeCount < kSsMaxResumes && suspendWake &&
                             (!resumeCount || tick - lastResumeTick >= kSsResumeGapTicks) &&
                             resumeEarlySs(gXhciRegs.va + (cap + 0x410u) / 4u)) {
                             if (!resumeCount) resumeTick = tick;
                             lastResumeTick = tick;
                             ++resumeCount;
                         }
-                        // Enumerated: stop 1 ms sampling and arm steady-state U0 keep-awake.
-                        if (dbDelta >= kSsEnumDoneDb) {
-                            ssEnumerated = true;
-                            if (tick >= kSsEnumTraceTicks) enumerationTicks = 1;
+                        // Leave 1 ms loop once past 3 s of clean U0 with active doorbells;
+                        // steady-state 500 ms keep-awake continues above.
+                        if (dbDelta >= kSsEnumDoneDb && pls == 0u && tick >= 3000u) {
+                            enumerationTicks = 1;
                         }
                         --enumerationTicks;
                         const bool report = !enumerationTicks ||
@@ -1637,25 +1646,19 @@ static void otgWorker(void *, wait_result_t)
                         }
                         if (enumerationTicks || gRoleWanted != gRoleApplied) continue;
                     }
-                    if (trace && !gCableDetached) {
+                    if (trace && !gCable.detached) {
                         states |= 1u << ((p2 >> 5) & 15u);
                         events |= p2 & 0x00fe0003u;
-                        if (++samples == 200 || ((p1 | p2) & 1u)) {
+                        if ((p1 & 1u) && !usb2Logged) {
+                            usb2Logged = true;
+                            printf("TB710FU OTG: USB2 port connected at sample=%u ports=%08x/%08x (keeping SS watch)\n",
+                                   samples, p1, p2);
+                        }
+                        if (++samples == 200 || (p2 & 1u)) {
                             const uint32_t wc = __atomic_load_n(&gSsWriteCount, __ATOMIC_RELAXED);
                             printf("TB710FU OTG: USB3 training samples=%u plsMask=%04x events=%08x ports=%08x/%08x p2w=%u(%08x,%08x,%08x,%08x)\n",
                                    samples, states, events, p1, p2, wc,
                                    gSsWrites[0], gSsWrites[1], gSsWrites[2], gSsWrites[3]);
-                            if (p2 & 1u) {
-                                initialDb = __atomic_load_n(&gDb1Count, __ATOMIC_RELAXED);
-                                initialIrq = __atomic_load_n(&gOtgIrqCount, __ATOMIC_RELAXED);
-                                __atomic_store_n(&gSsBlocked, 0u, __ATOMIC_RELAXED);
-                                __atomic_store_n(&gSsGuard, Usb3Phy::state.guardEnumeration ? 1u : 0u, __ATOMIC_RELEASE);
-                                enumerationTicks = Usb3Phy::state.guardEnumeration ? kSsEnumBudgetTicks
-                                                                                   : kSsEnumTraceTicks;
-                                enumerationTick = prevPls = 0;
-                                resumeTick = lastResumeTick = resumeCount = 0;
-                                ssEnumerated = false;
-                            }
                             samples = 200;
                         } else if (samples % 50u) {
                             continue;
@@ -1674,19 +1677,24 @@ static void otgWorker(void *, wait_result_t)
                 IOLockLock(gRoleLock);
             }
         }
-        const int targetRole = gRoleWanted;
+        const int targetRole = unplug ? kRoleDevice : gRoleWanted;
+        const unsigned epoch = gCable.epoch;
         __atomic_store_n(&gSsGuard, 0u, __ATOMIC_RELEASE);
         IOLockUnlock(gRoleLock);
 
         if (targetRole == kRoleHost && gRoleApplied != kRoleHost) {
+            // DP stays parked from CDC ownership through all QMP/reset writes.
+            // Never wait on the display gate while holding the UCSI role lock.
             gRoleApplied = enterHostMode();
-            if (gRoleApplied != kRoleHost) {
+            if (gRoleApplied == kRoleHost) {
+                DpCtrl::resumeAfterUsb();
+            } else {
                 IOLockLock(gRoleLock);
                 gRoleWanted = gRoleApplied;
                 IOLockUnlock(gRoleLock);
             }
         } else if (targetRole == kRoleDevice && gRoleApplied == kRoleHost) {
-            gOtgStage = leaveHostMode();
+            gOtgStage = leaveHostMode(unplug, epoch);
             if (gOtgStage == 5) {
                 gRoleApplied = kRoleDevice;
                 printf("TB710FU OTG: device role ready, CDC reclaim requested\n");
@@ -1717,7 +1725,7 @@ extern "C" void tb710fu_otg_ucsi_update(int connected, int usb, int partner, uin
         return;
     }
     int nextRole = gRoleWanted;
-    gCableDetached = connected == 0;
+    const bool edge = gCable.update(connected != 0);
     if (connected != 0 && (partner == 2 || partner == 4)) {
         nextRole = kRoleHost;
     } else if (connected != 0 && partner == 1) {
@@ -1728,6 +1736,9 @@ extern "C" void tb710fu_otg_ucsi_update(int connected, int usb, int partner, uin
                connected, usb, partner, status, nextRole == kRoleHost ? "host" : "device");
         gRoleWanted = nextRole;
         IOLockWakeup(gRoleLock, &gRoleWanted, false);
+    } else if (edge) {
+        // A physical disconnect alone does not request a role change.
+        IOLockWakeup(gRoleLock, &gRoleWanted, false);
     }
     IOLockUnlock(gRoleLock);
 }
@@ -1736,6 +1747,7 @@ extern "C" void tb710fu_dp_altmode_update(uint8_t port, uint8_t orientation, uin
                                           uint16_t svid, uint8_t pin_assignment,
                                           uint8_t hpd_state, uint8_t hpd_irq)
 {
+    if (DpCtrl::gDp.disabled) return;
     if (!DpCtrl::gDp.started || !DpCtrl::gDp.lock) {
         DpCtrl::gDp.port = port;
         DpCtrl::gDp.orientation = orientation;
@@ -1749,13 +1761,13 @@ extern "C" void tb710fu_dp_altmode_update(uint8_t port, uint8_t orientation, uin
         return;
     }
     IOLockLock(DpCtrl::gDp.lock);
-    const bool changed = (DpCtrl::gDp.port != port) ||
-                         (DpCtrl::gDp.orientation != orientation) ||
-                         (DpCtrl::gDp.muxCtrl != mux_ctrl) ||
-                         (DpCtrl::gDp.svid != svid) ||
-                         (DpCtrl::gDp.pinAssignment != pin_assignment) ||
-                         (DpCtrl::gDp.hpdState != hpd_state) ||
-                         (hpd_irq != 0u);
+    const bool linkCfgChanged = (DpCtrl::gDp.port != port) ||
+                                (DpCtrl::gDp.orientation != orientation) ||
+                                (DpCtrl::gDp.muxCtrl != mux_ctrl) ||
+                                (DpCtrl::gDp.svid != svid) ||
+                                (DpCtrl::gDp.pinAssignment != pin_assignment);
+    const bool newConfig = linkCfgChanged || DpCtrl::gDp.hpdState != hpd_state;
+    const bool changed = newConfig || hpd_irq != 0u;
     DpCtrl::gDp.port = port;
     DpCtrl::gDp.orientation = orientation;
     DpCtrl::gDp.muxCtrl = mux_ctrl;
@@ -1765,9 +1777,9 @@ extern "C" void tb710fu_dp_altmode_update(uint8_t port, uint8_t orientation, uin
     DpCtrl::gDp.hpdIrq = hpd_irq;
     DpCtrl::gDp.altNotifyCount++;
     if (changed) {
-        if (hpd_irq != 0u) {
-            DpCtrl::gDp.retrainReq = true;
-        }
+        /* Never let a following HPD IRQ coalesce away an unplug or mode change. */
+        if (newConfig) DpCtrl::gDp.faultHold = 0;
+        DpCtrl::gDp.retrainReq |= newConfig;
         DpCtrl::gDp.workPending = true;
         IOLockWakeup(DpCtrl::gDp.lock, &DpCtrl::gDp.workPending, false);
     }

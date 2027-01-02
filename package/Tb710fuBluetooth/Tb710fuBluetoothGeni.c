@@ -3,6 +3,7 @@
  * the only way this file touches the controller is through the caller's 32-bit ops, which is what keeps
  * memcpy/bzero/memset off MMIO by construction. */
 #include "Tb710fuBluetoothGeni.h"
+#include <stddef.h>
 
 static uint32_t rd(const TbBtGeni *g, uint32_t offset)
 {
@@ -286,7 +287,34 @@ uint32_t tb_bt_geni_tx_words(TbBtGeni *geni)
 
 int tb_bt_geni_write(TbBtGeni *geni, const uint8_t *bytes, uint32_t len)
 {
-    if (!geni || !geni->ops || (!bytes && len)) return TB_BT_GENI_ARGUMENT;
+    return tb_bt_geni_write_duplex(geni, bytes, len, NULL);
+}
+
+/* Keep hardware RTS/CTS enabled. Stop at capacity and let RFR provide
+ * backpressure. A continuous stream must not starve TX or reset its timer. */
+static void drain_during_tx(TbBtGeni *g, TbBtGeniRx *rx)
+{
+    if (!rx || !g->rx_open || sizeof(rx->bytes) - rx->len < TB_BYTES_PER_FIFO_WORD) return;
+    if (!(rd(g, TB_GENI_RX_FIFO_STATUS) & TB_RX_FIFO_WC_MASK)) return;
+    uint32_t room = (uint32_t)sizeof(rx->bytes) - rx->len;
+    if (room > 256u) room = 256u;
+    uint32_t got = 0;
+    if (!tb_bt_geni_read(g, rx->bytes + rx->len, room, &got)) rx->len += got;
+}
+
+static void note_tx_stall(TbBtGeni *g, const TbBtGeniRx *rx)
+{
+    if (!rx) return;
+    const uint32_t ios = rd(g, TB_GENI_IOS);
+    const uint32_t tx = tb_bt_geni_tx_words(g);
+    const uint32_t queued = rd(g, TB_GENI_RX_FIFO_STATUS) & TB_RX_FIFO_WC_MASK;
+    note(g, "tx-stall-ios-rxbytes", ios, rx->len);
+    note(g, "tx-stall-txwords-rxwords", tx, queued);
+}
+
+int tb_bt_geni_write_duplex(TbBtGeni *geni, const uint8_t *bytes, uint32_t len, TbBtGeniRx *rx)
+{
+    if (!geni || !geni->ops || (!bytes && len) || (rx && rx->len)) return TB_BT_GENI_ARGUMENT;
     if (!len) return TB_BT_GENI_OK;
     const uint64_t deadline = now_ns(geni) + TB_BT_TX_TIMEOUT_NS;
 
@@ -309,11 +337,13 @@ int tb_bt_geni_write(TbBtGeni *geni, const uint8_t *bytes, uint32_t len)
         const uint32_t space = queued >= geni->tx_depth_words ? 0u : geni->tx_depth_words - queued;
         if (!space) {
             if (now_ns(geni) >= deadline) {
+                note_tx_stall(geni, rx);
                 cancel_m(geni);
                 note(geni, "tx-space-timeout", queued, len - sent);
                 fail(geni, TB_BT_GENI_TIMEOUT);
                 return TB_BT_GENI_TIMEOUT;
             }
+            drain_during_tx(geni, rx);
             pause_us(geni, 4u);
             continue;
         }
@@ -332,11 +362,20 @@ int tb_bt_geni_write(TbBtGeni *geni, const uint8_t *bytes, uint32_t len)
     }
     settle(geni);
 
-    int rc = wait_mask(geni, TB_GENI_M_IRQ_STATUS, TB_M_CMD_DONE, TB_M_CMD_DONE, deadline);
+    int rc = TB_BT_GENI_TIMEOUT;
+    while (now_ns(geni) < deadline) {
+        if (rd(geni, TB_GENI_M_IRQ_STATUS) & TB_M_CMD_DONE) {
+            rc = TB_BT_GENI_OK;
+            break;
+        }
+        drain_during_tx(geni, rx);
+        pause_us(geni, 10u);
+    }
     const uint32_t status = rd(geni, TB_GENI_M_IRQ_STATUS);
     wr(geni, TB_GENI_M_IRQ_CLEAR, 0xffffffffu);
     settle(geni);
     if (rc || (status & (TB_M_CMD_FAILURE | TB_M_CMD_ABORT))) {
+        note_tx_stall(geni, rx);
         note(geni, "tx-fail", status, len);
         cancel_m(geni);
         fail(geni, rc ? rc : TB_BT_GENI_ERROR);
@@ -381,7 +420,7 @@ int tb_bt_geni_read(TbBtGeni *geni, uint8_t *out, uint32_t cap, uint32_t *got)
             uint32_t n = TB_BYTES_PER_FIFO_WORD;
             /* Only the final word of a burst can be partial, and a zero field there means four bytes
              * (qcom_geni_serial_get_char). */
-            if (last && i + 1u == words && last_bytes) n = last_bytes;
+            if (last && i + 1u == words && last_bytes && last_bytes < n) n = last_bytes;
             /* Keep unread words in GENI for the next poll. Dropping a word here
              * would leave the H4 framer with an incomplete frame. */
             if (n > cap - produced) goto done;

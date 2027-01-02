@@ -1,0 +1,19 @@
+Subject: [PATCH] ram-block: use a 256 KiB Data staging buffer
+Origin-Commit: UniXNU/RamBlock@85f7a1889d20b9d88a0a03f168ab851cecd24709
+Upstream-Ref: UniXNU/RamBlock@737f6dae119ef11990e77dc06bcead945098865e
+
+Take just the run length. Keep the eight-entry pool and sixteen range
+locks, limiting a fully allocated pool to 2 MiB. TB710FU can issue a
+256 KiB direct transfer and splits staged UFS requests at 128 KiB.
+
+diff --git a/NativeRamBlock.cpp b/NativeRamBlock.cpp
+--- a/NativeRamBlock.cpp
++++ b/NativeRamBlock.cpp
+@@ -78,6 +78,6 @@ class NativeRamBlock : public IOBlockStorageDevice {
+   uint8_t seedHash[32] = {};
+   persist::Overlay overlay;
+   uint8_t *overlayBits = nullptr, *stage = nullptr;   // stage: kStagePages pages, one write or read run
+-  static constexpr uint32_t kStagePages = 32;
++  static constexpr uint32_t kStagePages = 64;
+   // Direct mode runs requests concurrently; only a request's own state is unshared:
+   //  - a staging buffer from the pool (stage is its first entry), taken for the request;

@@ -25,6 +25,7 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 LOCK = json.loads((ROOT / 'upstream.lock.json').read_text())
 STORAGE_PIN = '7edb88fbae296fb7c8ce2f64e115e116e566d51c'
+RAM_BLOCK_PATCHES = (ROOT / 'patches/ram-block/0001-tb710fu-data-stage-256k.patch',)
 BRIDGE_REFERENCE = '1108068537d5396edb2c63b2f8c6f5b97b0a4bbc'
 
 
@@ -185,7 +186,6 @@ def main():
     verified_root = framework / 'kits/VerifiedRoot'
     virtio_block = framework / 'drivers/VirtioMmioBlock'
     ram_block = framework / 'drivers/RamBlock'
-    ram_block_cpp = ram_block / 'NativeRamBlock.cpp'
     interface_revisions = {}
     for directory in (verified_root / 'include', virtio_block, ram_block):
         if not directory.is_dir():
@@ -229,6 +229,9 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
         stage = Path(temporary) / 'ShengUfs'
         adapter.stage_source(source, stage, patches=patches)
         host_tests = adapter.run_host_tests(stage, output, patches=patches)
+        ram_stage = Path(temporary) / 'RamBlock'
+        adapter.stage_component(ram_block, ram_stage, interface_revisions['drivers/RamBlock'], RAM_BLOCK_PATCHES)
+        ram_block_cpp = ram_stage / 'NativeRamBlock.cpp'
         sources = [base, stage / 'NativeUfs.cpp', ram_block_cpp, ROOT / 'package/SourceStorage.cpp',
                    ROOT / 'package/SourceRootPolicies.cpp', ROOT / 'package/SourceRootBinding.cpp',
                    ROOT / 'package/BootWatchdogPolicy.c',
@@ -309,7 +312,9 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
                   'interface_revisions': interface_revisions,
                   'compile_records_sha256': {name: sha(path) for name, path in recipe_paths.items()},
                   'xnu_compile_record_sha256': sha(recipe_paths['cpp']),
-                  'board_patches': [{'path': str(path.relative_to(ROOT)), 'sha256': sha(path)} for path in patches],
+                  'board_patches': [{'path': str(path.relative_to(ROOT)), 'sha256': sha(path)}
+                                    for path in (*patches, *RAM_BLOCK_PATCHES)],
+                  'ram_block_staged_sha256': sha(ram_block_cpp),
                   'policies': policies, 'linked_into_kernel': False, 'startup_hook_selected': False,
                   'root_policy_handoff_exercised': False, 'runtime_qualified': False}
         report_path.write_text(json.dumps(report, indent=2) + '\n')

@@ -112,6 +112,13 @@ def check_generated_display():
     end = transformed.index('if(stagedReady)flipStagedNow();', start)
     if 'retireSwap(request,true,latchNow)' not in transformed[start:end]:
         raise SystemExit('staged flip precedes the retirement of the latched surface')
+    flip_fn = transformed[transformed.index('void flip(uint32_t iova,'):]
+    flip_fn = flip_fn[:flip_fn.index('static void tbCountTransform(')]
+    claim = flip_fn.index('if(!tb710fu_panel_flip_enter())return;')
+    flush = flip_fn.index('mdp[tbDirectCtlFlush[c]/4u]=tbDirectFlushMask;')
+    release = flip_fn.index('tb710fu_panel_flip_leave();')
+    if not claim < flip_fn.index('mdp[') < flush < release or 'return' in flip_fn[claim + len('if(!tb710fu_panel_flip_enter())return;'):release]:
+        raise SystemExit('panel flip must hold the DSC exclusion gate through CTL flush')
     scaled_slot = 'const int slot=directSlot(surface,memory,!isScaled);'
     if (transformed.count(scaled_slot) != 2 or
             'if(!allowUbwc)tb710fu_dpu_ubwc_note_slot(k,0);' not in transformed or

@@ -19,8 +19,7 @@
 //   bt=3  hmtbtfw20.tlv patch download (243-byte segments, vendor 0xFC00/0x1E), board id, hmtnv20.bin
 //         with its HCI/deep-sleep tags rewritten, SoC logging off, the authoritative HCI Reset, build
 //         info, Read_BD_ADDR (and an optional write from "tb710fu-bt-bdaddr").
-//   bt=4  publish the IOService with an IOUserClient for HCI traffic. No poll thread runs: a transaction
-//         is driven synchronously by whoever calls in, under one lock.
+//   bt=4  run the polled H4 bridge between /dev/cu.BLTH and GENI, including full-duplex SCO.
 // Sub-arguments: tb710fu-bt-log=0 quiets the evidence lines, tb710fu-bt-fw=<dir> moves the VFS firmware
 // fallback, tb710fu-bt-speed=<baud> overrides the device tree's 3.2 Mbaud (it must be in the clock table),
 // tb710fu-bt-bdaddr=AA:BB:CC:DD:EE:FF sets the address when the module reports a blank one.
@@ -1221,6 +1220,8 @@ void btWorker(void *, wait_result_t)
     uint32_t txLogCount = 0;
     uint64_t summaryDueNs = 0;
     uint8_t buf[256];
+    static TbBtGeniRx duringTx = {};
+    uint32_t rxOffset = 0;
 
     auto processUartRx = [&](bool deliverToTty) -> bool {
         if (deliverToTty) {
@@ -1228,11 +1229,22 @@ void btWorker(void *, wait_result_t)
             if (gVscShim.rxSpace() < Tb710fuBtVscShim::rxReserve) return false;
         }
         uint32_t rxLen = 0;
-        const int rrc = tb_bt_geni_read(&gGeni, buf, sizeof(buf), &rxLen);
-        if (rrc != TB_BT_GENI_OK) native_tb710fu_bt_stats[1] = -rrc;
+        const uint8_t *src = buf;
+        if (duringTx.len) {
+            // Older than anything left in GENI. Keep each pass within
+            // rxReserve, including when the TTY can take only part of it.
+            src = duringTx.bytes + rxOffset;
+            rxLen = duringTx.len - rxOffset;
+            if (rxLen > sizeof(buf)) rxLen = sizeof(buf);
+            rxOffset += rxLen;
+            if (rxOffset == duringTx.len) rxOffset = duringTx.len = 0;
+        } else {
+            const int rrc = tb_bt_geni_read(&gGeni, buf, sizeof(buf), &rxLen);
+            if (rrc != TB_BT_GENI_OK) native_tb710fu_bt_stats[1] = -rrc;
+        }
         if (!rxLen) return false;
         for (uint32_t i = 0; i < rxLen; ++i) {
-            const uint8_t b = buf[i];
+            const uint8_t b = src[i];
             if (gVscShim.discardPreviousByte(b)) continue;
             if (gVscShim.rxFramer.pos == 0) {
                 if (b == kIbsSleepInd) {
@@ -1292,6 +1304,9 @@ void btWorker(void *, wait_result_t)
         const uint64_t session = qbt_transport_session();
         const bool active = session != 0;
         if (session != bridgeSession) {
+            // Finish the old wire prefix without handing old bytes to a
+            // reopened TTY. changeTtySession then retires any partial tail.
+            while (duringTx.len) (void)processUartRx(false);
             /* Close out the session that is ending before the shim state is cleared, so a boot log
              * always records what the host asked the radio for and what came back. Without this a
              * reconnect that never happened looks exactly like a reconnect that was never attempted. */
@@ -1310,8 +1325,9 @@ void btWorker(void *, wait_result_t)
             gVscShim.drainRx(deliverShimRx);
             if (gVscShim.le.path == Tb710fuBtExtended::Unselected)
                 gVscShim.le.requested = __atomic_load_n(&qbt_le_compat,__ATOMIC_RELAXED) == 1;
-            for (unsigned frames = 0; frames < 8u; ++frames) {
-                const int action = gVscShim.pullFrame(takeShimTx);
+            for (unsigned frames = 0; frames < 8u && !duringTx.len; ++frames) {
+                const int action = gVscShim.pullFrame(takeShimTx,
+                    __atomic_load_n(&qbt_sco_block, __ATOMIC_RELAXED) == 1);
                 if (action == 2) {
                     gVscShim.drainRx(deliverShimRx);
                     busy = true;
@@ -1320,7 +1336,8 @@ void btWorker(void *, wait_result_t)
                 if (action == 1) {
                     // Check again after IBS, which can wait through a complete reopen.
                     if (!ibsEnsureAwake() || qbt_transport_session() != session) break;
-                    const int wrc = tb_bt_geni_write(&gGeni, gVscShim.txBuf, (uint32_t)gVscShim.txHave);
+                    const int wrc = tb_bt_geni_write_duplex(&gGeni, gVscShim.txBuf,
+                                                            (uint32_t)gVscShim.txHave, &duringTx);
                     if (!gVscShim.txStreamChunk && gVscShim.txBuf[0] == 0x01 && gVscShim.txHave >= 4) {
                         const uint16_t op = uint16_t(gVscShim.txBuf[1]) | (uint16_t(gVscShim.txBuf[2]) << 8);
                         if (Tb710fuBtVscShim::isConnectionCommand(op))
@@ -1340,7 +1357,10 @@ void btWorker(void *, wait_result_t)
                         btprintf("h4 tx incomplete expected=%u result=%d\n", (unsigned)gVscShim.txHave, wrc);
                         reportedShortWrite = true;
                     }
-                    gVscShim.consumeForwarded(written);
+                    gVscShim.consumeForwarded(written, duringTx.len);
+                    // Publish the submitted command before parsing a fast
+                    // reply. Only now may an IBS byte trigger its own TX.
+                    while (duringTx.len && processUartRx(true)) {}
                     busy = true;
                     if (!written) break;
                     continue;
@@ -1351,6 +1371,10 @@ void btWorker(void *, wait_result_t)
             if (gVscShim.flushDeferredRx()) busy = true;
             if (gVscShim.tickPhyTimeouts(nowNs())) busy = true;
             gVscShim.drainRx(deliverShimRx);
+        }
+        if (gVscShim.scoDirty) {
+            qbt_transport_sco_report(&gVscShim.sco);
+            gVscShim.scoDirty = false;
         }
         if (gVscShim.le.dirty) {
             auto &l = gVscShim.le;

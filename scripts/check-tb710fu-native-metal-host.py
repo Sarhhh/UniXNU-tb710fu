@@ -63,17 +63,20 @@ def main():
         run("cargo", "test", "--locked", "--workspace", "--features", "native-metal-v2-ffi/host-mock")
         cpp = runpy.run_path(str(source / "tools/run_cpp_tests.py"))
         decoder = args.cffdump or cpp["GOLDEN_CFFDUMP"]
-        if decoder.is_file():
+        if decoder is not None and decoder.is_file():
+            env["NM_CFFDUMP"] = str(decoder.resolve())
             # Keep test fixtures outside the production source and its receipt.
             cases = Path(tmp) / "packets"
-            for folder in ("cpp/pm4-a740", "cpp/compiler-shim", "schema"):
+            for folder in ("cpp/pm4-a740", "cpp/compiler-shim", "schema", "objc/NativeAdrenoMetalV2"):
                 shutil.copytree(source / folder, cases / folder)
             (cases / "tools").mkdir()
             shutil.copy2(source / "tools/run_cpp_tests.py", cases / "tools")
             subprocess.run(["git", "apply", "--no-index", ROOT / "tests/tb710fu-metal-pm4-fixtures.patch"],
                            cwd=cases, env={**env, "GIT_CEILING_DIRECTORIES": tmp}, check=True)
-            run(sys.executable, "tools/run_cpp_tests.py", "--cffdump", decoder, cwd=cases)
+            run(sys.executable, "tools/run_cpp_tests.py", cwd=cases)
         else:
+            if os.environ.get("NM_REQUIRE_CFFDUMP") == "1":
+                ap.error("NM_REQUIRE_CFFDUMP=1 needs a cffdump executable")
             pm4 = Path("cpp/pm4-a740")
             binary = Path(tmp) / "pm4_a740_test"
             run(env["CXX"], "-std=c++20", "-Wall", "-Wextra", "-Werror",
@@ -85,7 +88,13 @@ def main():
             run(binary, *(Path(tmp) / f"case-{i}.rd" for i in range(10)))
             cpp["run_compiler_shim_tests"](source)
             print("SKIP external cffdump packet comparison (decoder unavailable)", flush=True)
-        run(sys.executable, "tools/run_objc_tests.py")
+        # 86fd9f7 protects the backing while the host retains the anchor.
+        # Check that guarantee and the original eviction after releasing it.
+        objc = Path(tmp) / "objc-fixture"
+        shutil.copytree(source, objc, ignore=shutil.ignore_patterns(".git", "target"))
+        subprocess.run(["git", "apply", "--no-index", ROOT / "tests/tb710fu-metal-objc-fixtures.patch"],
+                       cwd=objc, env={**env, "GIT_CEILING_DIRECTORIES": tmp}, check=True)
+        run(sys.executable, "tools/run_objc_tests.py", cwd=objc)
         # Compare the generated code, not just two successful compiles. The
         # old set iteration order could change the final driver CDHash.
         header = Path(tmp) / "encode.h"
@@ -101,7 +110,7 @@ def main():
         build = Path(tmp) / "mesa"
         run("meson", "setup", build, mesa, "--wrap-mode=nodownload", *CONFIG["MESA_COMPILER_OPTIONS"])
         run("ninja", "-C", build, "-j4", *CONFIG["MESA_COMPILER_ARCHIVES"])
-        run(sys.executable, "tools/run_objc_tests.py", "--mesa-src", mesa, "--mesa-build", build)
+        run(sys.executable, "tools/run_objc_tests.py", "--mesa-src", mesa, "--mesa-build", build, cwd=objc)
     print("PASS NativeMetal Rust, C++, ObjC++ host-mock and ObjC++ with AIR")
 
 

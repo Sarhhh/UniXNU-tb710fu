@@ -103,13 +103,19 @@ int tb710fu_nvt_decode_points(const uint8_t *report, size_t bytes,
 
 #define TB710FU_NVT_WATCHDOG_FRAMES 10u
 
-/* Armed by a standby wake until the first valid point report, including idle. */
-struct tb710fu_nvt_resume {
-    int armed;
-    unsigned streak;
+/* Classify only the six-byte status prefix. Empty slots are not faults. */
+enum tb710fu_nvt_prefix {
+    TB710FU_NVT_UNREAD, TB710FU_NVT_OTHER, TB710FU_NVT_ZERO, TB710FU_NVT_FF,
+    TB710FU_NVT_HANDSHAKE, TB710FU_NVT_WATCHDOG
+};
+enum tb710fu_nvt_prefix tb710fu_nvt_prefix_kind(const uint8_t *data, size_t bytes);
+
+struct tb710fu_nvt_fault_run {
+    enum tb710fu_nvt_prefix kind;
+    unsigned streak, faults;
 };
 
-int tb710fu_nvt_resume_recovery(struct tb710fu_nvt_resume *resume, int count, uint8_t first);
+int tb710fu_nvt_recovery_due(struct tb710fu_nvt_fault_run *run, enum tb710fu_nvt_prefix kind);
 
 /* One SPI transaction. The driver gives this to GENI; the host tests provide
  * a model. `len` covers the whole transaction including the command byte. */
@@ -180,6 +186,7 @@ int tb710fu_nvt_write_byte(struct tb710fu_nvt_chip *chip, uint32_t address, uint
 #define TB710FU_NVT_PEN_ATTEMPTS     5u
 #define TB710FU_NVT_PEN_TAIL_NS      40000000ull
 #define TB710FU_NVT_RESET_STATE_INIT 0xA0u
+#define TB710FU_NVT_RESET_STATE_REK  0xA1u
 #define TB710FU_NVT_RESET_STATE_MAX  0xAFu
 #define TB710FU_NVT_MAX_PARTITIONS   64u
 #define TB710FU_NVT_BULK_WRITE_CHUNK 2048u
@@ -215,6 +222,14 @@ struct tb710fu_nvt_dl_diag {
 
 int tb710fu_nvt_read_fw_info(struct tb710fu_nvt_chip *chip, uint32_t event_buf,
                              struct tb710fu_nvt_fw_info *info);
+
+/* Require baseline calibration and valid firmware info on the same page.
+ * Use one poll to check a late start without repeating a download. */
+int tb710fu_nvt_wait_rek(struct tb710fu_nvt_chip *chip, uint8_t *state,
+                         struct tb710fu_nvt_fw_info *info, unsigned polls);
+
+/* Preflight all download descriptors before allowing scanout to stop. */
+int tb710fu_nvt_validate_download(const uint8_t *image, size_t bytes);
 
 /* Full NT36532 no-flash host download (SWRST_SIF -> BLD HW CRC -> TX_AUTO_COPY ->
  * partition SRAM writes -> FW CRC enable -> BOOT_RDY -> reset-state check). */

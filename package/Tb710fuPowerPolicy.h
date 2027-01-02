@@ -6,6 +6,15 @@
 namespace TbPower {
 enum Mode : int { Balanced = 0, Saver = 1, Performance = 2 };
 
+// Independent, boot-local comparisons in automatic mode. Zero selects
+// the original policy. A720 dispatch and the bright idle streak default on.
+enum LatencyOption : int {
+    A720Dispatch = 1,
+    BrightIdleStreak = 2,
+    EarlyGpuVote = 4,
+    LatencyMask = A720Dispatch | BrightIdleStreak | EarlyGpuVote
+};
+
 struct Policy {
     unsigned cpuFloorKHz[4]; // EPSS domains, not logical CPU numbers
     unsigned l3FloorKHz;
@@ -182,8 +191,61 @@ struct FrameStartup {
     }
 };
 
+// The submit lock serializes the single writer. Publish the dark-job generation
+// and the number of lit submissions since it together. Each governor has its
+// own cursor, so a dark interval between polls also breaks frame history.
+struct LitSubmissions {
+    uint64_t state;
+
+    uint64_t snapshot() const { return __atomic_load_n(&state, __ATOMIC_ACQUIRE); }
+
+    void record(bool lit) {
+        const uint64_t old = __atomic_load_n(&state, __ATOMIC_RELAXED);
+        const uint64_t generation = (old >> 32) + (lit ? 0u : 1u);
+        const uint32_t count = lit ? uint32_t(old) + 1u : 0u;
+        __atomic_store_n(&state, (generation << 32) | count, __ATOMIC_RELEASE);
+    }
+
+    uint32_t consume(uint64_t &cursor, bool &reset) const {
+        const uint64_t now = snapshot();
+        reset = (now >> 32) != (cursor >> 32);
+        const uint32_t delta = uint32_t(now) - (reset ? 0u : uint32_t(cursor));
+        cursor = now;
+        return delta;
+    }
+};
+
+// A short submission train can finish before the busy average has risen.
+// Each consumer owns one instance. Keep the original start time, even on a
+// steady stream, and rearm only after a quiet interval. Never span a reset.
+struct SubmitStartup {
+    static constexpr uint64_t durationNs = 120000000ull;
+    static constexpr uint64_t rearmNs = 300000000ull;
+    uint64_t start, remainingNs, quietNs;
+    unsigned jobs;
+
+    unsigned update(uint64_t now, uint64_t elapsedNs, uint32_t delta, bool allowed) {
+        if (!allowed || !now || now < start) {
+            *this = {};
+            return 0;
+        }
+        remainingNs = elapsedNs >= remainingNs ? 0 : remainingNs - elapsedNs;
+        quietNs = elapsedNs >= rearmNs - quietNs ? rearmNs : quietNs + elapsedNs;
+        if (delta) {
+            if (!start || quietNs == rearmNs) {
+                start = now;
+                remainingNs = durationNs;
+                jobs = 0;
+            }
+            quietNs = 0;
+            if (remainingNs) jobs = delta >= 2u - jobs ? 2u : jobs + delta;
+        }
+        return remainingNs ? jobs : 0;
+    }
+};
+
 // Newest first. Consume each burst once so steady traffic keeps the same
-// renewal cadence. Ages include polls where the fence query was unavailable.
+// renewal cadence.
 struct SubmitWindow {
     uint64_t ageNs[3];
     unsigned count;
@@ -238,11 +300,61 @@ struct SustainedLoad {
         return ticks[1] == peerSamples || ticks[2] == peerSamples || ticks[3] == peerSamples;
     }
 };
+
+// The governor samples whole intervals. On a fall, keep the highest demand
+// seen during the hold. Count elapsed time even when events shorten a tick.
+struct DdrVoteWindow {
+    uint64_t lowNs;
+    unsigned peak, base;
+    int mode;
+    uint32_t cycle;
+    bool wasDark, retrying;
+
+    void lowerFailed() {
+        // One prompt retry. Persistent timeouts can spend tens of ms in
+        // the TCS poll, so require another window before trying again.
+        if (retrying) lowNs = peak = 0;
+        retrying = true;
+    }
+
+    unsigned target(unsigned current, unsigned want, unsigned cap, int newMode,
+                    uint32_t awakeCycle, bool dark, bool fast, uint64_t ns) {
+        const bool transition = cycle != awakeCycle || mode != newMode || wasDark != dark;
+        if (transition || base != current) {
+            // Never charge a long dark interval against a new lit hold.
+            if (transition) ns = 0;
+            cycle = awakeCycle;
+            mode = newMode;
+            wasDark = dark;
+            base = current;
+            lowNs = peak = 0;
+            retrying = false;
+        }
+        if (want > cap) want = cap;
+        if (dark || current > cap || want >= current) {
+            lowNs = peak = 0;
+            retrying = false;
+            return want;
+        }
+        if (want > peak) peak = want;
+        const uint64_t hold = fast ? 192000000ull : 64000000ull;
+        // A failed lower leaves 'current' unchanged. Keep the expired
+        // window for the first retry unless demand catches up.
+        if (lowNs >= hold || ns >= hold - lowNs) {
+            lowNs = hold;
+            return peak;
+        }
+        lowNs += ns;
+        return current;
+    }
+};
+
 // DCVS publishes the last completed interval. Readers never access MMIO.
 // Atomic payload and timestamp let them skip an in-progress replacement.
 struct GpuSample {
     uint64_t stamp;
     uint32_t packed;
+    LitSubmissions submissions;
     void publish(uint64_t now, unsigned mhz, unsigned pct, int tempDeciC, bool valid) {
         __atomic_store_n(&stamp, 0ull, __ATOMIC_RELAXED);
         if (!valid || !now || !mhz || mhz > 4095 || pct > 100 ||
@@ -268,6 +380,9 @@ struct GpuSample {
 extern const TbPower::GpuSample *tb710fu_dcvs_sample();
 
 extern "C" int tb710fu_power_mode(void);
+extern "C" int tb710fu_latency_policy(void);
 extern "C" bool tb710fu_a750_cpu_peer_ready(uint64_t now, uint64_t maxAge);
 extern "C" void tb710fu_interaction_started(uint64_t now);
-extern "C" void tb710fu_governor_wait(unsigned ms, uint64_t lastSample);
+extern "C" void tb710fu_governor_policy_changed(void);
+extern "C" void tb710fu_governor_wait(unsigned ms, uint64_t lastSample,
+                                       const uint32_t *pending = nullptr);

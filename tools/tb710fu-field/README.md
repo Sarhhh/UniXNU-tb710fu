@@ -121,22 +121,30 @@ snapshot is emitted. Both `--idle` and `--delta` return same-boot increments.
 Use snapshots outside the measurement window. A live poll can change the
 very CPU, network and display decisions under study.
 
-- `csw`, `idle_filtered`, `initiated_rises` and `quantum_up` aggregate the
-  scheduler's per-CPU totals. `lit_quiet_waits` counts extended requests,
-  `short_frame_tails` early releases, and `cpu_dark_long` / `cpu_dark_short`
-  the 1000 / 250 ms choices.
-- `sparse_samples` and `display_rises` track GPU samples and successful
-  extra display votes. `gpu_dark` counts 1000 ms idle requests.
+The adaptive governor registers a read-only v2 snapshot. It samples existing
+counters independently, without reading hardware or changing polling rates.
+
+- `csw` sums per-CPU scheduler switch callbacks. `fast_up0` through `fast_up3`
+  track successful scheduler boosts by EPSS domain (A520, A720-low, X4,
+  A720-high).
+- `cpu_dark_long` and `cpu_dark_short` count 1000 and 250 ms CPU wait
+  selections. `gpu_dark` and `ssc_dark` count 1000 ms choices by the A750
+  and sensor workers.
 - `burst_waits`, `quiet_waits` and `wifi_dark` count associated 2 / 8 / 40 ms
-  intervals that reached the scheduler. `ssc_dark_long` and `ssc_dark_retry`
-  count 5 s and 1 s sensor wait selections.
-- `cdc_dark_waits` counts extended CDC waits with confirmed detach.
-  This extension is independent of the prior 16 fields. A missing driver
-  returns -1 in the raw sysctl. A delta is absent or null if unavailable.
-- Events can interrupt a wait immediately. These numbers cannot be summed
-  into elapsed time, hardware wakeups, energy or frame rate. Missing providers,
-  an older format, a wrap or a malformed counter make this group null without
-  discarding the independent battery and backlight evidence.
+  Wi-Fi intervals that reached the scheduler. The optional `cdc_dark_waits`
+  counts longer CDC waits with confirmed detach. An absent CDC driver
+  yields -1 in the raw sysctl and a null delta.
+
+The tools also accept two v1 endpoints from earlier builds. That version
+includes `idle_filtered`, `initiated_rises`, `quantum_up`, `lit_quiet_waits`,
+`short_frame_tails`, `sparse_samples`, `display_rises` and separate
+`ssc_dark_long` / `ssc_dark_retry` counts for 5 s / 1 s sensor waits.
+Only the v2 snapshot has the per-domain boost counts and `ssc_dark`.
+
+Events can interrupt a wait immediately. These counts cannot establish
+elapsed time, hardware wakeups, energy or frame rate. Mixed or unsupported
+versions, incomplete required fields and decreasing or out-of-range counters
+make this group null while preserving battery and backlight evidence.
 
 `reported_sleep_seconds` is the increase in continuous time beyond awake
 Mach time. A dark panel alone does not establish sleep. Check this duration

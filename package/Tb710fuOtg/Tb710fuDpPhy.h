@@ -25,6 +25,7 @@ constexpr uint32_t kOffDpPhy = 0x2a00u;
 constexpr uint32_t kComPhyModeCtrl = 0x00u;
 constexpr uint32_t kComSwReset = 0x04u;
 constexpr uint32_t kComPowerDownCtrl = 0x08u;
+constexpr uint32_t kComSwiCtrl = 0x0cu;
 constexpr uint32_t kComTypecCtrl = 0x10u;
 constexpr uint32_t kComResetOvrdCtrl = 0x1cu;
 
@@ -44,9 +45,12 @@ constexpr uint32_t kPhyAuxCfg7 = 0x03cu;
 constexpr uint32_t kPhyAuxCfg8 = 0x040u;
 constexpr uint32_t kPhyAuxCfg9 = 0x044u;
 constexpr uint32_t kPhyAuxIntMask = 0x054u;
+constexpr uint32_t kPhyAuxIntClr  = 0x058u; /* QMP v6 dp_catalog_aux_clear_hw_int_v420 */
 constexpr uint32_t kPhyVcoDiv = 0x070u;
 constexpr uint32_t kPhyTx0Tx1LaneCtl = 0x078u;
 constexpr uint32_t kPhyTx2Tx3LaneCtl = 0x09cu;
+constexpr uint32_t kPhySpare0 = 0x0c8u; /* dp_catalog_ctrl_phy_lane_cfg_v420 */
+constexpr uint32_t kPhyAuxIntStat = 0x0e0u; /* QMP v6 dp_catalog_aux_clear_hw_int_v420 */
 constexpr uint32_t kPhyStatus = 0x0e4u;
 
 /* QSERDES V6 COM (relative to kOffSerdes) */
@@ -152,6 +156,8 @@ struct State {
     bool rail;
     bool auxReady;
     bool pllReady;
+    bool linkClkOn;
+    bool pixelClkOn;
     bool reverse;
     bool dpOnly4Lane;
     uint32_t linkRateMbps;
@@ -214,10 +220,19 @@ static bool ensureMapped() {
     return true;
 }
 
+static bool enableCoreClocks() {
+    if (!ensureMapped()) return false;
+    return enableCbcr(gPhy.dispCc, kDispCcAhbCbcr) &&
+           updateRcgr(gPhy.dispCc, kDispCcDptx0AuxCmdRcgr, kDispCcDptx0AuxCfgRcgr, 0x00000001u) &&
+           enableCbcr(gPhy.dispCc, kDispCcDptx0AuxCbcr);
+}
+
 static bool initAux(bool reverse, bool dpOnly4Lane) {
     if (!ensureMapped()) return false;
     if (!gPhy.rail) {
-        if (!tb710fu_cdc_usb3_supply || !tb710fu_cdc_usb3_supply(1)) {
+        // LDOG3 is a switch, not a reference-counted regulator. The role
+        // manager drains DP before stopping a live SuperSpeed owner.
+        if (!Usb3Phy::state.ready && (!tb710fu_cdc_usb3_supply || !tb710fu_cdc_usb3_supply(1))) {
             printf("TB710FU DP: USB3/DP PHY supply enable failed\n");
             return false;
         }
@@ -231,35 +246,62 @@ static bool initAux(bool reverse, bool dpOnly4Lane) {
         printf("TB710FU DP: USB3_PHY_GDSC power-on timeout\n");
     }
 
-    /* Enable GCC AUX + COM_AUX clocks */
+    /* Enable GCC AUX + COM_AUX clocks (rcg 0x39070 defaults to BI_TCXO 19.2 MHz) */
     (void)enableCbcr(gPhy.gccUsb, 0x60u);
     (void)enableCbcr(gPhy.gccUsb, 0x64u);
 
-    /* If USB3 PHY is not already running, deassert common & phy resets and init DP COM */
+    /* Ensure DP PHY reset is released safely without disturbing live USB3 */
     if (!Usb3Phy::state.ready) {
-        wr(gPhy.gccPhy, 0x00u, 1u);
-        wr(gPhy.gccPhy, 0x08u, 1u);
+        wr(gPhy.gccPhy, 0x00u, 1u); /* GCC_USB3_PHY_PRIM_BCR */
+        wr(gPhy.gccPhy, 0x08u, 1u); /* GCC_USB3_DP_PHY_PRIM_BCR */
         IODelay(20);
         wr(gPhy.gccPhy, 0x08u, 0u);
         wr(gPhy.gccPhy, 0x00u, 0u);
         IODelay(20);
+    } else if (rd(gPhy.gccPhy, 0x08u) & 1u) {
+        wr(gPhy.gccPhy, 0x08u, 0u); /* release GCC_USB3_DP_PHY_PRIM_BCR if left asserted */
+        IODelay(20);
     }
 
-    /* DP COM init: power up, override resets, select orientation and mode */
-    wr(gPhy.qmp, kOffCom + kComPowerDownCtrl, 0x01u);
-    wr(gPhy.qmp, kOffCom + kComResetOvrdCtrl, 0x15u);
-    /* TYPEC_CTRL: SW_PORTSELECT (bit 0) | SW_PORTSELECT_MUX (bit 1); bit 0 = reverse */
-    wr(gPhy.qmp, kOffCom + kComTypecCtrl, 0x02u | (reverse ? 0x01u : 0x00u));
-    /* PHY_MODE_CTRL: 0x02 = DP-only (4-lane), 0x03 = USB3+DP combo (2-lane) */
-    wr(gPhy.qmp, kOffCom + kComPhyModeCtrl, dpOnly4Lane ? 0x02u : 0x03u);
-    /* Deassert DP PHY reset (keep USB3 reset if DP-only, or release both if combo) */
-    wr(gPhy.qmp, kOffCom + kComResetOvrdCtrl, dpOnly4Lane ? 0x04u : 0x00u);
-    wr(gPhy.qmp, kOffCom + kComSwReset, 0x01u);
-    IODelay(10);
-    wr(gPhy.qmp, kOffCom + kComSwReset, 0x00u);
+    /* QPHY_V3_DP_COM_RESET_OVRD_CTRL (0x1c) bits from Linux phy-qcom-qmp-combo.c:
+     *   BIT(0) SW_DPPHY_RESET   BIT(1) SW_DPPHY_RESET_MUX
+     *   BIT(2) SW_USB3PHY_RESET BIT(3) SW_USB3PHY_RESET_MUX
+     *   BIT(4) SW_USB4PHY_RESET BIT(5) SW_USB4PHY_RESET_MUX */
+    constexpr uint32_t kRstDp   = 0x03u;
+    constexpr uint32_t kRstUsb3 = 0x0cu;
+    constexpr uint32_t kRstAll  = 0x3fu;
 
-    /* qmp_v4_dp_aux_init */
-    wr(gPhy.qmp, kOffDpPhy + kPhyPdCtl, 0x3du);
+    if (Usb3Phy::state.ready) {
+        /* Live USB3 host/combo: NEVER touch USB3 QSERDES RXA or assert SW_USB3PHY_RESET
+         * underneath a running DWC3/xHCI (which stalls pipe_clk and hangs Aggre NoC).
+         * Only update QMP COM mux/reset-override bits for 2-lane combo vs 4-lane DP-only. */
+        wr(gPhy.qmp, kOffCom + kComPowerDownCtrl, rd(gPhy.qmp, kOffCom + kComPowerDownCtrl) | 0x01u);
+        wr(gPhy.qmp, kOffCom + kComTypecCtrl, 0x02u | (reverse ? 0x01u : 0x00u));
+        wr(gPhy.qmp, kOffCom + kComPhyModeCtrl, dpOnly4Lane ? 0x02u : 0x03u);
+        wr(gPhy.qmp, kOffCom + kComSwiCtrl, rd(gPhy.qmp, kOffCom + kComSwiCtrl) & ~0x03u);
+        const uint32_t ovrd = rd(gPhy.qmp, kOffCom + kComResetOvrdCtrl);
+        wr(gPhy.qmp, kOffCom + kComResetOvrdCtrl, ovrd & (dpOnly4Lane ? ~kRstDp : ~(kRstDp | kRstUsb3)));
+        wr(gPhy.qmp, kOffCom + kComSwReset, rd(gPhy.qmp, kOffCom + kComSwReset) & ~0x01u);
+        IODelay(10);
+    } else {
+        /* Override HW resets via *_MUX bits before changing mode/orientation. */
+        wr(gPhy.qmp, kOffCom + kComPowerDownCtrl, 0x01u);
+        wr(gPhy.qmp, kOffCom + kComResetOvrdCtrl, kRstAll);
+        /* TYPEC_CTRL: SW_PORTSELECT (bit 0) | SW_PORTSELECT_MUX (bit 1); bit 0 = reverse */
+        wr(gPhy.qmp, kOffCom + kComTypecCtrl, 0x02u | (reverse ? 0x01u : 0x00u));
+        /* PHY_MODE_CTRL: 0x02 = DP-only (4-lane), 0x03 = USB3+DP combo (2-lane) */
+        wr(gPhy.qmp, kOffCom + kComPhyModeCtrl, dpOnly4Lane ? 0x02u : 0x03u);
+        wr(gPhy.qmp, kOffCom + kComSwiCtrl, rd(gPhy.qmp, kOffCom + kComSwiCtrl) & ~0x03u);
+        /* Release DP reset (and USB3 if combo); keep USB3 held in reset for DP-only. */
+        wr(gPhy.qmp, kOffCom + kComResetOvrdCtrl, dpOnly4Lane ? (kRstAll & ~kRstDp) : (kRstAll & ~(kRstDp | kRstUsb3)));
+        wr(gPhy.qmp, kOffCom + kComSwReset, 0x01u);
+        IODelay(10);
+        wr(gPhy.qmp, kOffCom + kComSwReset, 0x00u);
+    }
+
+    /* qmp_v4_dp_aux_init (matches phy-qcom-qmp-dp-phy.h + live.dtb [offset, value] pairs):
+     * PD_CTL bits: PWRDN(0x01) | PSR_PWRDN(0x02) | AUX_PWRDN(0x04) | PLL_PWRDN(0x20) | DP_CLAMP_EN(0x40) = 0x67 */
+    wr(gPhy.qmp, kOffDpPhy + kPhyPdCtl, 0x67u);
     wr(gPhy.qmp, kOffSerdes + kComBiasEnClkbuf, 0x17u);
     wr(gPhy.qmp, kOffDpPhy + kPhyAuxCfg0, 0x00u);
     wr(gPhy.qmp, kOffDpPhy + kPhyAuxCfg1, 0x13u);
@@ -273,10 +315,11 @@ static bool initAux(bool reverse, bool dpOnly4Lane) {
     wr(gPhy.qmp, kOffDpPhy + kPhyAuxCfg9, 0x03u);
     wr(gPhy.qmp, kOffDpPhy + kPhyAuxIntMask, 0x1fu);
 
-    /* Enable DISP_CC AHB + DPTX0 AUX clock (parent 0 = BI_TCXO 19.2 MHz) */
-    (void)enableCbcr(gPhy.dispCc, kDispCcAhbCbcr);
-    (void)updateRcgr(gPhy.dispCc, kDispCcDptx0AuxCmdRcgr, kDispCcDptx0AuxCfgRcgr, 0x00000001u);
-    (void)enableCbcr(gPhy.dispCc, kDispCcDptx0AuxCbcr);
+    /* Recheck AHB + AUX after QMP reset, before any AUX transaction. */
+    if (!enableCoreClocks()) {
+        gPhy.auxReady = false;
+        return false;
+    }
 
     gPhy.reverse = reverse;
     gPhy.dpOnly4Lane = dpOnly4Lane;
@@ -315,30 +358,43 @@ static bool configureLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse) {
     default: return false;
     }
 
+    /* Disable pixel & link clocks before reprogramming PLL on rate-downshift retries */
+    gPhy.pixelClkOn = false;
+    gPhy.linkClkOn = false;
+    wr(gPhy.dispCc, kDispCcDptx0Pixel0Cbcr, rd(gPhy.dispCc, kDispCcDptx0Pixel0Cbcr) & ~1u);
+    wr(gPhy.dispCc, kDispCcDptx0LinkCbcr, rd(gPhy.dispCc, kDispCcDptx0LinkCbcr) & ~1u);
+    wr(gPhy.dispCc, kDispCcDptx0LinkIntfCbcr, rd(gPhy.dispCc, kDispCcDptx0LinkIntfCbcr) & ~1u);
+    wr(gPhy.qmp, kOffDpPhy + kPhyCfg, 0x00u);
+
+    /* dp_catalog_ctrl_phy_lane_cfg_v420: required on SM8650 QMP v6 for 4-lane & orientation muxing */
+    wr(gPhy.qmp, kOffDpPhy + kPhySpare0, (reverse ? 0x20u : 0x10u) | (lanes & 0x0fu));
+
+    /* Configure DP PHY lane power first (exact SM8650 4nm-v1.1 order):
+     * PWRDN(0x01) | AUX(0x04) | PLL(0x20) | CLAMP(0x40) = 0x65; LANE_0_1=0x08, LANE_2_3=0x10 */
+    wr(gPhy.qmp, kOffDpPhy + kPhyCfg1, 0x0fu);
+    uint32_t pdCtl = 0x01u | 0x04u | 0x20u | 0x40u;
+    if (lanes == 4u || reverse) pdCtl |= 0x08u; /* DP_PHY_PD_CTL_LANE_0_1_PWRDN */
+    if (lanes == 4u || !reverse) pdCtl |= 0x10u; /* DP_PHY_PD_CTL_LANE_2_3_PWRDN */
+    wr(gPhy.qmp, kOffDpPhy + kPhyPdCtl, pdCtl);
+
     writeTbl(gPhy.qmp, kOffSerdes, kSerdesCommon, sizeof(kSerdesCommon) / sizeof(kSerdesCommon[0]));
     writeTbl(gPhy.qmp, kOffSerdes, rateTbl, rateLen);
-    writeTbl(gPhy.qmp, kOffTxa, kTxCommon, sizeof(kTxCommon) / sizeof(kTxCommon[0]));
-    writeTbl(gPhy.qmp, kOffTxb, kTxCommon, sizeof(kTxCommon) / sizeof(kTxCommon[0]));
 
-    /* Default swing/pre-emphasis before PLL lock */
-    wr(gPhy.qmp, kOffTxa + kTxDrvLvl, 0x27u);
-    wr(gPhy.qmp, kOffTxb + kTxDrvLvl, 0x27u);
-    wr(gPhy.qmp, kOffTxa + kTxEmpPost1Lvl, 0x20u);
-    wr(gPhy.qmp, kOffTxb + kTxEmpPost1Lvl, 0x20u);
-
-    /* qmp_v456_configure_dp_phy */
-    wr(gPhy.qmp, kOffDpPhy + kPhyCfg1, 0x0fu);
-    uint32_t pdCtl = 0x3du; /* PWRDN | AUX | PLL | CLAMP */
-    if (lanes == 4u || reverse) pdCtl |= 0x02u; /* LANE_0_1 */
-    if (lanes == 4u || !reverse) pdCtl |= 0x04u; /* LANE_2_3 */
-    wr(gPhy.qmp, kOffDpPhy + kPhyPdCtl, pdCtl);
+    wr(gPhy.qmp, kOffDpPhy + kPhyVcoDiv, vcoDiv);
     wr(gPhy.qmp, kOffDpPhy + kPhyMode, reverse ? 0x4cu : 0x5cu);
-
     wr(gPhy.qmp, kOffDpPhy + kPhyAuxCfg1, 0x13u);
     wr(gPhy.qmp, kOffDpPhy + kPhyAuxCfg2, 0xa4u);
     wr(gPhy.qmp, kOffDpPhy + kPhyTx0Tx1LaneCtl, 0x05u);
+    writeTbl(gPhy.qmp, kOffTxa, kTxCommon, sizeof(kTxCommon) / sizeof(kTxCommon[0]));
     wr(gPhy.qmp, kOffDpPhy + kPhyTx2Tx3LaneCtl, 0x05u);
+    writeTbl(gPhy.qmp, kOffTxb, kTxCommon, sizeof(kTxCommon) / sizeof(kTxCommon[0]));
     wr(gPhy.qmp, kOffDpPhy + kPhyVcoDiv, vcoDiv);
+
+    /* Default swing/pre-emphasis before PLL lock */
+    wr(gPhy.qmp, kOffTxa + kTxDrvLvl, 0x2au);
+    wr(gPhy.qmp, kOffTxb + kTxDrvLvl, 0x2au);
+    wr(gPhy.qmp, kOffTxa + kTxEmpPost1Lvl, 0x20u);
+    wr(gPhy.qmp, kOffTxb + kTxEmpPost1Lvl, 0x20u);
 
     wr(gPhy.qmp, kOffDpPhy + kPhyCfg, 0x01u);
     wr(gPhy.qmp, kOffDpPhy + kPhyCfg, 0x05u);
@@ -346,11 +402,14 @@ static bool configureLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse) {
     wr(gPhy.qmp, kOffDpPhy + kPhyCfg, 0x09u);
     wr(gPhy.qmp, kOffSerdes + kComResetsmCntrl, 0x20u);
 
+    /* Wait for link PLL and check DISP_CC_MDSS_DPTX0 clocks */
+    const uint32_t cReady = rd(gPhy.qmp, kOffSerdes + kComCReadyStatus);
+    const uint32_t cmnSt = rd(gPhy.qmp, kOffSerdes + kComCmnStatus);
     if (!pollMask(gPhy.qmp, kOffSerdes + kComCReadyStatus, 0x01u, 0x01u, 40, 500) ||
         !pollMask(gPhy.qmp, kOffSerdes + kComCmnStatus, 0x03u, 0x03u, 40, 500)) {
-        printf("TB710FU DP: PHY PLL lock timeout (c_ready=%02x cmn=%02x)\n",
-               rd(gPhy.qmp, kOffSerdes + kComCReadyStatus),
-               rd(gPhy.qmp, kOffSerdes + kComCmnStatus));
+        printf("TB710FU DP: PHY PLL lock timeout (c_ready=%02x->%02x cmn=%02x->%02x)\n",
+               cReady, rd(gPhy.qmp, kOffSerdes + kComCReadyStatus),
+               cmnSt, rd(gPhy.qmp, kOffSerdes + kComCmnStatus));
         return false;
     }
 
@@ -361,11 +420,16 @@ static bool configureLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse) {
         return false;
     }
 
-    /* Enable DISP_CC DPTX0 link clocks (parent 1 = DP0_PHY_PLL_LINK_CLK, src_sel = 1 << 8) */
-    (void)updateRcgr(gPhy.dispCc, kDispCcDptx0LinkCmdRcgr, kDispCcDptx0LinkCfgRcgr, (1u << 8) | 1u);
-    wr(gPhy.dispCc, kDispCcDptx0LinkDiv, 0u);
-    (void)enableCbcr(gPhy.dispCc, kDispCcDptx0LinkCbcr);
-    (void)enableCbcr(gPhy.dispCc, kDispCcDptx0LinkIntfCbcr);
+    /* Enable DISP_CC DPTX0 link clocks (parent 1 = DP0_PHY_PLL_LINK_CLK, src_sel = 1 << 8).
+     * Do NOT overwrite kDispCcDptx0LinkDiv (0x8188): in Linux dispcc-sm8550.c it is
+     * clk_regmap_div_ro_ops (hardware-configured read-only divider). */
+    if (!updateRcgr(gPhy.dispCc, kDispCcDptx0LinkCmdRcgr, kDispCcDptx0LinkCfgRcgr, (1u << 8) | 1u) ||
+        !enableCbcr(gPhy.dispCc, kDispCcDptx0LinkCbcr) ||
+        !enableCbcr(gPhy.dispCc, kDispCcDptx0LinkIntfCbcr)) {
+        printf("TB710FU DP: DPTX0 link clock did not start\n");
+        return false;
+    }
+    gPhy.linkClkOn = true;
 
     /* Lane bias & driver enable after link clock */
     uint32_t bias0, bias1, drvr0, drvr1;
@@ -408,39 +472,165 @@ static bool configureLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse) {
     return true;
 }
 
-static bool configurePixelClock(uint32_t pixelKhz, uint32_t linkRateMbps) {
-    if (!gPhy.mapped || !gPhy.pllReady || !pixelKhz) return false;
-    /* VCO_DIV output frequency in kHz:
-     * RBR 1620 -> /2 = 810000 kHz, HBR 2700 -> /2 = 1350000 kHz,
-     * HBR2 5400 -> /4 = 1350000 kHz, HBR3 8100 -> /6 = 1350000 kHz */
-    uint32_t parentKhz = (linkRateMbps == 1620u) ? 810000u : 1350000u;
-    /* Use M/N fractional divider on DISP_CC_MDSS_DPTX0_PIXEL0_CLK_SRC (parent 2 = DP0_PHY_PLL_VCO_DIV_CLK) */
-    uint32_t m = pixelKhz;
-    uint32_t n = parentKhz;
-    while (n > 32767u) {
-        m >>= 1;
-        n >>= 1;
+static void rationalBestApprox(uint64_t num, uint64_t den, uint64_t maxNum, uint64_t maxDen,
+                               uint64_t *bestNum, uint64_t *bestDen) {
+    uint64_t n0 = 0, d0 = 1, n1 = 1, d1 = 0;
+    uint64_t n = num, d = den;
+    while (d != 0) {
+        const uint64_t a = n / d;
+        const uint64_t r = n % d;
+        const uint64_t n2 = n0 + a * n1;
+        const uint64_t d2 = d0 + a * d1;
+        if (n2 > maxNum || d2 > maxDen) {
+            uint64_t k = 0;
+            if (n1 && d1) {
+                const uint64_t kn = (maxNum - n0) / n1;
+                const uint64_t kd = (maxDen - d0) / d1;
+                k = kn < kd ? kn : kd;
+            }
+            if (k > 0) {
+                const uint64_t nc = n0 + k * n1;
+                const uint64_t dc = d0 + k * d1;
+                if (2 * k > a || (2 * k == a && d0 * num > n0 * den)) {
+                    n1 = nc;
+                    d1 = dc;
+                }
+            }
+            break;
+        }
+        n0 = n1; d0 = d1;
+        n1 = n2; d1 = d2;
+        n = d; d = r;
     }
-    if (m == 0u) m = 1u;
-    if (n <= m) n = m + 1u;
-    wr(gPhy.dispCc, kDispCcDptx0Pixel0M, m & 0xffffu);
-    wr(gPhy.dispCc, kDispCcDptx0Pixel0N, (~(n - m)) & 0xffffu);
-    wr(gPhy.dispCc, kDispCcDptx0Pixel0D, (~n) & 0xffffu);
-    /* src_sel = 2 (bits 10:8), mode = 2 (dual-edge MND, bits 13:12), hid_div = 1 (bits 4:0) */
-    const uint32_t cfg = (2u << 12) | (2u << 8) | 1u;
-    if (!updateRcgr(gPhy.dispCc, kDispCcDptx0Pixel0CmdRcgr, kDispCcDptx0Pixel0CfgRcgr, cfg)) {
-        return false;
-    }
-    return enableCbcr(gPhy.dispCc, kDispCcDptx0Pixel0Cbcr);
+    *bestNum = n1 ? n1 : 1;
+    *bestDen = d1 ? d1 : 1;
 }
 
-static void powerOff() {
-    if (gPhy.mapped) {
-        wr(gPhy.qmp, kOffDpPhy + kPhyPdCtl, 0x00u);
+static bool configurePixelClock(uint32_t pixelKhz, uint32_t linkRateMbps,
+                                uint32_t *outM = nullptr, uint32_t *outN = nullptr,
+                                bool singlePixel = false) {
+    if (!gPhy.mapped || !gPhy.pllReady || !pixelKhz) return false;
+    /* VCO_DIV output frequency in kHz:
+     * RBR 1620 -> /2 = 810000 kHz, HBR/HBR2/HBR3 -> 1350000 kHz.
+     * Keep wire kHz intact: halving an odd clock here truncates 500 Hz. */
+    const uint32_t parentKhz = (linkRateMbps == 1620u) ? 810000u : 1350000u;
+    uint64_t m = 1, n = 1;
+    rationalBestApprox(pixelKhz, parentKhz * (singlePixel ? 1u : 2u), 0xffffu, 0xffffu, &m, &n);
+    if (m > n) m = n;
+    /* Match the single-pixel dock capture (HID=1, unity); widebus used bypass. */
+    uint32_t cfg = (2u << 8) | (singlePixel ? 1u : 0u);
+    if (m != n) {
+        cfg |= (2u << 12); /* DUAL_EDGE MND mode */
+        wr(gPhy.dispCc, kDispCcDptx0Pixel0M, (uint32_t)(m & 0xffffu));
+        wr(gPhy.dispCc, kDispCcDptx0Pixel0N, (uint32_t)((~(n - m)) & 0xffffu));
+        wr(gPhy.dispCc, kDispCcDptx0Pixel0D, (uint32_t)((~n) & 0xffffu));
+    } else {
+        wr(gPhy.dispCc, kDispCcDptx0Pixel0M, 0u);
+        wr(gPhy.dispCc, kDispCcDptx0Pixel0N, 0u);
+        wr(gPhy.dispCc, kDispCcDptx0Pixel0D, 0u);
+    }
+    if (!updateRcgr(gPhy.dispCc, kDispCcDptx0Pixel0CmdRcgr, kDispCcDptx0Pixel0CfgRcgr, cfg)) {
+        gPhy.pixelClkOn = false;
+        return false;
+    }
+    if (!enableCbcr(gPhy.dispCc, kDispCcDptx0Pixel0Cbcr)) {
+        gPhy.pixelClkOn = false;
+        return false;
+    }
+    gPhy.pixelClkOn = true;
+    if (outM) *outM = (uint32_t)m;
+    if (outN) *outN = (uint32_t)n;
+    return true;
+}
+
+static uint32_t clearAuxPhyIrq() {
+    if (!gPhy.mapped) return 0u;
+    const uint32_t st = rd(gPhy.qmp, kOffDpPhy + kPhyAuxIntStat);
+    wr(gPhy.qmp, kOffDpPhy + kPhyAuxIntClr, 0x1fu);
+    wr(gPhy.qmp, kOffDpPhy + kPhyAuxIntClr, 0x9fu);
+    wr(gPhy.qmp, kOffDpPhy + kPhyAuxIntClr, 0x00u);
+    return st;
+}
+
+static void disableLinkClocks() {
+    gPhy.pixelClkOn = false;
+    gPhy.linkClkOn = false;
+    if (!gPhy.mapped) return;
+    wr(gPhy.dispCc, kDispCcDptx0Pixel0Cbcr, rd(gPhy.dispCc, kDispCcDptx0Pixel0Cbcr) & ~1u);
+    (void)updateRcgr(gPhy.dispCc, kDispCcDptx0Pixel0CmdRcgr, kDispCcDptx0Pixel0CfgRcgr, 0u);
+    wr(gPhy.dispCc, kDispCcDptx0LinkIntfCbcr, rd(gPhy.dispCc, kDispCcDptx0LinkIntfCbcr) & ~1u);
+    wr(gPhy.dispCc, kDispCcDptx0LinkCbcr, rd(gPhy.dispCc, kDispCcDptx0LinkCbcr) & ~1u);
+    (void)updateRcgr(gPhy.dispCc, kDispCcDptx0LinkCmdRcgr, kDispCcDptx0LinkCfgRcgr, 0u);
+}
+
+static void readAuxDbg(uint32_t *pd, uint32_t *ov, uint32_t *md,
+                       uint32_t *tc, uint32_t *ac, uint32_t *ld = nullptr) {
+    if (!gPhy.mapped) {
+        if (pd) *pd = 0u;
+        if (ov) *ov = 0u;
+        if (md) *md = 0u;
+        if (tc) *tc = 0u;
+        if (ac) *ac = 0u;
+        if (ld) *ld = 0u;
+        return;
+    }
+    if (pd) *pd = rd(gPhy.qmp, kOffDpPhy + kPhyPdCtl);
+    if (ov) *ov = rd(gPhy.qmp, kOffCom + kComResetOvrdCtrl);
+    if (md) *md = rd(gPhy.qmp, kOffCom + kComPhyModeCtrl);
+    if (tc) *tc = rd(gPhy.qmp, kOffCom + kComTypecCtrl);
+    if (ac) *ac = rd(gPhy.dispCc, kDispCcDptx0AuxCbcr);
+    if (ld) *ld = rd(gPhy.dispCc, kDispCcDptx0LinkDiv);
+}
+
+static void readClockDbg(uint32_t out[12]) {
+    for (int i = 0; i < 12; ++i) out[i] = 0u;
+    if (!gPhy.mapped) return;
+    out[0] = rd(gPhy.dispCc, kDispCcDptx0Pixel0CmdRcgr);
+    out[1] = rd(gPhy.dispCc, kDispCcDptx0Pixel0CfgRcgr);
+    out[2] = rd(gPhy.dispCc, kDispCcDptx0Pixel0M);
+    out[3] = rd(gPhy.dispCc, kDispCcDptx0Pixel0N);
+    out[4] = rd(gPhy.dispCc, kDispCcDptx0Pixel0D);
+    out[5] = rd(gPhy.dispCc, kDispCcDptx0Pixel0Cbcr);
+    out[6] = rd(gPhy.dispCc, kDispCcDptx0LinkCmdRcgr);
+    out[7] = rd(gPhy.dispCc, kDispCcDptx0LinkCfgRcgr);
+    out[8] = rd(gPhy.dispCc, kDispCcDptx0LinkDiv);
+    out[9] = rd(gPhy.dispCc, kDispCcDptx0LinkCbcr);
+    out[10] = rd(gPhy.dispCc, kDispCcDptx0LinkIntfCbcr);
+    out[11] = rd(gPhy.dispCc, kDispCcDptx0AuxCbcr);
+}
+
+static void pulseStreamMisr() {
+    if (!gPhy.mapped) return;
+    /* Upstream msm_dp_catalog_ctrl_config_misc / qmp_v6 DP_PHY_MISR_CTRL (0xc0): 0x3 -> 0x1 */
+    wr(gPhy.qmp, kOffDpPhy + 0x0c0u, 0x03u);
+    wr(gPhy.qmp, kOffDpPhy + 0x0c0u, 0x01u);
+}
+
+static void powerOff(bool keepAux = false) {
+    if (gPhy.mapped && gPhy.rail) {
+        disableLinkClocks();
+        wr(gPhy.qmp, kOffDpPhy + kPhyCfg, 0x00u);
+        IODelay(100);
+        wr(gPhy.qmp, kOffDpPhy + kPhyPdCtl, keepAux ? 0x67u : 0x02u);
+        if (!keepAux) {
+            if (!Usb3Phy::state.ready) {
+                wr(gPhy.qmp, kOffCom + kComPhyModeCtrl, 0x01u); /* back to USB3-only default */
+            } else {
+                wr(gPhy.qmp, kOffCom + kComResetOvrdCtrl,
+                   rd(gPhy.qmp, kOffCom + kComResetOvrdCtrl) | 0x03u); /* hold DP in reset, keep USB3 live */
+            }
+        }
     }
     gPhy.pllReady = false;
-    gPhy.auxReady = false;
-    gPhy.dpOnly4Lane = false;
+    if (!keepAux) {
+        gPhy.auxReady = false;
+        gPhy.dpOnly4Lane = false;
+        if (gPhy.rail && !Usb3Phy::state.ready && !tb710fu_cdc_usb3_supply(0))
+            printf("TB710FU DP: LDOG3 release failed\n");
+        // USB3 may power the rail down during the next role handoff.
+        // Never reuse this session's vote on another cable.
+        gPhy.rail = false;
+    }
     gPhy.linkRateMbps = 0;
     gPhy.lanes = 0;
 }

@@ -18,6 +18,13 @@ enum { QBT_LE_COUNTERS = 17 };
 extern int qbt_le_compat;
 extern uint32_t qbt_le_sequence;
 extern uint32_t qbt_le_counts[QBT_LE_COUNTERS];
+/* Cumulative counters for the current boot, including across TTY reopens. */
+struct qbt_sco_stats {
+    uint32_t setup, linked, rejected, blocked;
+    uint32_t tx, rx, overlap, tx_fail, hw_error;
+};
+extern int qbt_sco_block;
+void qbt_transport_sco_report(const struct qbt_sco_stats *);
 int qbt_transport_init(const struct qbt_transport_ops *);
 void qbt_transport_boot_result(int error, const char *firmware, uint32_t baud);
 void qbt_transport_power_result(bool enabled, int error, const char *firmware, uint32_t baud);

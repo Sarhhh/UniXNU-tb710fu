@@ -155,6 +155,9 @@ RAM-only profiles must retain their own storage policy.
 | `tb710fu-cpufreq-min` | `u32` | `0` | L1.5 | yes | `Tb710fuCpuFreq.cpp` | Manual CPUFreq minimum floor override in MHz for experiments. |
 | `tb710fu-cpufreq-peer` | `u32` | `0` | L1.5 | yes | `Tb710fuCpuFreq.cpp` | Peer-cluster CPUFreq coupling override for experiments. |
 | `tb710fu-cpufreq-turbo` | `u32` | `1` | L1.5 | yes | `Tb710fuCpuFreq.cpp` | Allow A720 turbo OPP rows on EPSS domains d1 and d3 (0 disables them). |
+| `tb710fu-dp` | `u32` | `1` | L1.5 | no | `GopDisplayStart.cpp,Tb710fuOtg` | Enable USB-C DisplayPort Alt Mode and the external framebuffer, including DP-to-HDMI docks. |
+| `tb710fu-dp-always-reg` | `u32` | `1` | L1.5 | yes | `Tb710fuExternalDisplay.cpp` | Register the external framebuffer at boot for WindowServer enumeration. Set to 0 to defer registration until hotplug. |
+| `tb710fu-dp-disable` | `u32` | `0` | L1.5 | yes | `GopDisplayStart.cpp,Tb710fuOtg` | Disable both the DP worker and the external framebuffer, overriding tb710fu-dp. |
 | `tb710fu-gop` | `u32` | `0` | L1 | no | `GopDisplayStart.cpp` | Start TB710FU IOMobileFramebuffer GOP display adapter. |
 | `tb710fu-gop-dpi` | `u32` | `0` | L1 | no | `GopDisplayStart.cpp` | Override reported panel DPI for GOP display. |
 | `tb710fu-gop-frame` | `u32` | `0` | L1 | yes | `GopDisplaySupport.cpp` | Diagnostic GOP frame-level trace/override flag (disabled in release). |

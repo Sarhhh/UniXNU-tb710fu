@@ -410,44 +410,59 @@ static void nvt_make_frame(struct nvt_model *model, uint32_t event_buf, unsigned
 
 static void test_nvt_resume_recovery(void)
 {
-    struct tb710fu_nvt_resume resume = {0};
+    struct tb710fu_nvt_fault_run run = {0};
     struct tb710fu_nvt_point points[TB710FU_NVT_MAX_CONTACTS];
     uint8_t report[TB710FU_NVT_POINT_REPORT_BYTES] = {0};
-    unsigned i;
+    unsigned i, j;
     int count;
 
-    memset(report, 0x77, 6);
-    count = tb710fu_nvt_decode_points(report, sizeof(report), 3200u, 2000u,
-                                      points, TB710FU_NVT_MAX_CONTACTS);
-    CHECK_EQ(count, TB710FU_NVT_ERR_FRAME);
-    for (i = 0; i < 10u; ++i)
-        CHECK_EQ(tb710fu_nvt_resume_recovery(&resume, count, report[0]), 0);
-
-    resume.armed = 1;
-    for (i = 0; i < 9u; ++i)
-        CHECK_EQ(tb710fu_nvt_resume_recovery(&resume, count, report[0]), 0);
-    CHECK_EQ(tb710fu_nvt_resume_recovery(&resume, TB710FU_NVT_ERR_BUS, 0), 0);
-    CHECK_EQ(resume.streak, 0u);
-    CHECK_EQ(tb710fu_nvt_resume_recovery(&resume, count, report[0]), 0);
-    CHECK_EQ(tb710fu_nvt_resume_recovery(&resume, count, 0xfdu), 0);
-    CHECK_EQ(resume.streak, 0u);
-    for (i = 0; i < 9u; ++i)
-        CHECK_EQ(tb710fu_nvt_resume_recovery(&resume, count, report[0]), 0);
-    CHECK_EQ(tb710fu_nvt_resume_recovery(&resume, count, report[0]), 1);
-    CHECK_EQ(tb710fu_nvt_resume_recovery(&resume, count, report[0]), 1);
-    CHECK_EQ(resume.streak, 10u);
-
-    /* A partial marker is a normal idle report. It ends the wake window. */
+    CHECK_EQ(tb710fu_nvt_prefix_kind(NULL, 6), TB710FU_NVT_UNREAD);
+    CHECK_EQ(tb710fu_nvt_prefix_kind(report, 5), TB710FU_NVT_UNREAD);
+    /* An idle first point, with or without an earlier wake, never masks a later run. */
+    for (j = 0; j < 2u; ++j) {
+        memset(report, j ? 0xff : 0, sizeof(report));
+        CHECK_EQ(tb710fu_nvt_prefix_kind(report, 6), j ? TB710FU_NVT_FF : TB710FU_NVT_ZERO);
+        for (i = 0; i < 16u; ++i)
+            CHECK_EQ(tb710fu_nvt_recovery_due(&run, tb710fu_nvt_prefix_kind(report, 6)), 0);
+        CHECK_EQ(tb710fu_nvt_decode_points(report, sizeof(report), 3200u, 2000u, points, 10), 0);
+        memset(report, 0x77, 6);
+        CHECK_EQ(tb710fu_nvt_prefix_kind(report, 6), TB710FU_NVT_HANDSHAKE);
+        CHECK_EQ(tb710fu_nvt_decode_points(report, sizeof(report), 3200u, 2000u, points, 10),
+                 TB710FU_NVT_ERR_FRAME);
+        for (i = 1; i <= 11u; ++i)
+            CHECK_EQ(tb710fu_nvt_recovery_due(&run, tb710fu_nvt_prefix_kind(report, 6)), i >= 10u);
+        CHECK_EQ(run.streak, 10u);
+    }
     report[5] = 0u;
     count = tb710fu_nvt_decode_points(report, sizeof(report), 3200u, 2000u,
                                       points, TB710FU_NVT_MAX_CONTACTS);
     CHECK_EQ(count, 0);
-    CHECK_EQ(tb710fu_nvt_resume_recovery(&resume, count, report[0]), 0);
-    CHECK_EQ(resume.armed, 0);
-    CHECK_EQ(resume.streak, 0u);
-    resume.armed = 1;
-    CHECK_EQ(tb710fu_nvt_resume_recovery(&resume, 1, 0x09u), 0);
-    CHECK_EQ(resume.armed, 0);
+    CHECK_EQ(tb710fu_nvt_prefix_kind(report, 6), TB710FU_NVT_OTHER);
+    CHECK_EQ(tb710fu_nvt_recovery_due(&run, TB710FU_NVT_OTHER), 0);
+    CHECK_EQ(run.streak, 0u);
+    for (i = 0; i < 6u; ++i) report[i] = (i & 1u) ? 0xfdu : 0xfeu;
+    CHECK_EQ(tb710fu_nvt_prefix_kind(report, 6), TB710FU_NVT_WATCHDOG);
+    CHECK_EQ(tb710fu_nvt_decode_points(report, sizeof(report), 3200u, 2000u, points, 10),
+             TB710FU_NVT_ERR_FRAME);
+    for (i = 0; i < 9; ++i) CHECK_EQ(tb710fu_nvt_recovery_due(&run, TB710FU_NVT_WATCHDOG), 0);
+    CHECK_EQ(tb710fu_nvt_recovery_due(&run, TB710FU_NVT_HANDSHAKE), 0);
+    CHECK_EQ(tb710fu_nvt_recovery_due(&run, TB710FU_NVT_WATCHDOG), 0);
+    CHECK_EQ(tb710fu_nvt_recovery_due(&run, TB710FU_NVT_UNREAD), 0);
+    CHECK_EQ(run.streak, 0u);
+    CHECK_EQ(run.faults, 0u);
+    for (i = 1; i <= 20; ++i)
+        CHECK_EQ(tb710fu_nvt_recovery_due(&run, i & 1u ? TB710FU_NVT_WATCHDOG :
+                                          TB710FU_NVT_HANDSHAKE), i == 20u);
+    CHECK_EQ(tb710fu_nvt_recovery_due(&run, TB710FU_NVT_ZERO), 0);
+    CHECK_EQ(run.faults, 0u);
+    for (i = 1; i <= 10; ++i)
+        CHECK_EQ(tb710fu_nvt_recovery_due(&run, tb710fu_nvt_prefix_kind(report, 6)), i == 10u);
+    report[4] = 0;
+    CHECK_EQ(tb710fu_nvt_prefix_kind(report, 6), TB710FU_NVT_OTHER);
+    /* A blank first slot does not imply that the other nine slots are empty. */
+    memset(report, 0, sizeof(report));
+    report[6] = 0x11u;
+    CHECK_EQ(tb710fu_nvt_decode_points(report, sizeof(report), 3200u, 2000u, points, 10), 1);
 }
 
 static void test_nvt(void)
@@ -1754,6 +1769,10 @@ struct dl_model {
     int saw_swrst;
     int saw_auto_copy;
     int saw_boot_rdy;
+    unsigned reset_reads, rek_after;
+    uint8_t reset, alt_reset;
+    int alt_info, bad_info;
+    int bus_error;
     uint32_t g_ilm;
     uint32_t g_dlm;
     size_t ilm_written;
@@ -1794,8 +1813,13 @@ static int dl_model_xfer(void *ctx, const uint8_t *tx, uint8_t *rx, size_t len)
         } else if (addr == TB710FU_NVT_BLD_ILM_DLM_CRC) {
             rx[2] = 0x07u;
         } else if (addr == TB710FU_NVT_EVENT_BUF + TB710FU_NVT_EVENT_RESET_COMP && m->saw_boot_rdy) {
-            rx[2] = 0xA0u;
-        } else if (addr == TB710FU_NVT_EVENT_BUF + TB710FU_NVT_EVENT_FWINFO && m->saw_boot_rdy && len >= 40u) {
+            if (m->bus_error) return -1;
+            rx[2] = (++m->reset_reads > m->rek_after) ? m->reset : 0xa0u;
+        } else if (addr == TB710FU_NVT_EVENT_BUF_E + TB710FU_NVT_EVENT_RESET_COMP && m->saw_boot_rdy) {
+            rx[2] = m->alt_reset;
+        } else if (((addr == TB710FU_NVT_EVENT_BUF + TB710FU_NVT_EVENT_FWINFO && !m->bad_info) ||
+                    (addr == TB710FU_NVT_EVENT_BUF_E + TB710FU_NVT_EVENT_FWINFO && m->alt_info)) &&
+                   m->saw_boot_rdy && len >= 40u) {
             rx[2 + 0] = 0x24u;
             rx[2 + 1] = (uint8_t)(0xFFu - 0x24u);
             rx[2 + 2] = 40u;
@@ -1822,8 +1846,11 @@ static void test_nvt_download(void)
     struct tb710fu_nvt_chip chip;
     struct tb710fu_nvt_dl_diag diag;
     struct tb710fu_nvt_fw_info info;
+    uint8_t state = 0;
 
     memset(&m, 0, sizeof(m));
+    m.reset = 0xa1u;
+    m.rek_after = 3u;
     memset(img, 0, sizeof(img));
     fw_put32(img, 0x00u, 0x200u);      /* ILM bin */
     fw_put32(img, 0x04u, 0x000000u);   /* ILM sram */
@@ -1848,6 +1875,12 @@ static void test_nvt_download(void)
     CHECK_EQ(tb710fu_nvt_chip_init(&chip, &bus, scratch, sizeof(scratch), rx, sizeof(rx)), TB710FU_NVT_OK);
     chip.event_buf = TB710FU_NVT_EVENT_BUF_E; /* Start at 0x11C400; model answers on 0x125800 */
 
+    CHECK_EQ(tb710fu_nvt_validate_download(img, sizeof(img)), TB710FU_NVT_OK);
+    fw_put32(img, 0x34u, sizeof(img) + 1u);
+    CHECK_EQ(tb710fu_nvt_validate_download(img, sizeof(img)), TB710FU_NVT_ERR_FW);
+    CHECK_EQ(tb710fu_nvt_download_firmware(&chip, img, sizeof(img), &diag), TB710FU_NVT_ERR_FW);
+    CHECK_EQ(m.saw_swrst, 0);
+    fw_put32(img, 0x34u, 0u);
     CHECK_EQ(tb710fu_nvt_download_firmware(&chip, img, sizeof(img), &diag), TB710FU_NVT_OK);
     CHECK_EQ(m.saw_swrst, 1);
     CHECK_EQ(m.saw_auto_copy, 1);
@@ -1861,6 +1894,42 @@ static void test_nvt_download(void)
     CHECK_EQ(chip.event_buf, TB710FU_NVT_EVENT_BUF);
     CHECK_EQ(diag.event_buf, TB710FU_NVT_EVENT_BUF);
     CHECK_EQ(diag.crc_flags, 0x07u);
+    CHECK_EQ(diag.reset_state[0], 0xa0u);
+    CHECK_EQ(tb710fu_nvt_wait_rek(&chip, &state, &info, 51u), TB710FU_NVT_OK);
+    CHECK_EQ(state, 0xa1u);
+    CHECK_EQ(m.reset_reads, 4u);
+    m.reset = 0xa3u;
+    CHECK_EQ(tb710fu_nvt_wait_rek(&chip, &state, &info, 1u), TB710FU_NVT_OK);
+    m.reset = 0xffu;
+    m.reset_reads = 0u;
+    CHECK_EQ(tb710fu_nvt_wait_rek(&chip, &state, &info, 51u), TB710FU_NVT_ERR_TIMEOUT);
+    CHECK_EQ(m.reset_reads, 51u);
+    m.reset = 0xa0u;
+    CHECK_EQ(tb710fu_nvt_wait_rek(&chip, &state, &info, 51u), TB710FU_NVT_ERR_TIMEOUT);
+    m.bus_error = 1;
+    CHECK_EQ(tb710fu_nvt_wait_rek(&chip, &state, &info, 1u), TB710FU_NVT_ERR_BUS);
+    m.bus_error = 0;
+    m.alt_reset = 0xa2u;
+    /* Valid metadata on primary and REK on alternate cannot be combined. */
+    CHECK_EQ(tb710fu_nvt_wait_rek(&chip, &state, &info, 1u), TB710FU_NVT_ERR_FW);
+    CHECK_EQ(chip.event_buf, TB710FU_NVT_EVENT_BUF);
+    CHECK_EQ(info.valid, 0);
+    m.reset = 0xa1u;
+    m.rek_after = m.reset_reads + 2u;
+    CHECK_EQ(tb710fu_nvt_wait_rek(&chip, &state, &info, 3u), TB710FU_NVT_OK);
+    CHECK_EQ(chip.event_buf, TB710FU_NVT_EVENT_BUF);
+    CHECK_EQ(state, 0xa1u);
+    m.reset = 0xa0u;
+    m.alt_info = 1;
+    CHECK_EQ(tb710fu_nvt_wait_rek(&chip, &state, &info, 1u), TB710FU_NVT_OK);
+    CHECK_EQ(chip.event_buf, TB710FU_NVT_EVENT_BUF_E);
+    CHECK_EQ(state, 0xa2u);
+    CHECK_EQ(info.valid, 1);
+    chip.event_buf = TB710FU_NVT_EVENT_BUF;
+    m.bad_info = 1;
+    m.reset = 0xa1u;
+    CHECK_EQ(tb710fu_nvt_wait_rek(&chip, &state, &info, 1u), TB710FU_NVT_OK);
+    CHECK_EQ(chip.event_buf, TB710FU_NVT_EVENT_BUF_E);
 
     CHECK_EQ(tb710fu_nvt_read_fw_info(&chip, chip.event_buf, &info), TB710FU_NVT_OK);
     CHECK_EQ(info.valid, 1);

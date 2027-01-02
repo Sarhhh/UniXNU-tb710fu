@@ -20,6 +20,16 @@ See [boot compatibility](../../docs/TB710FU_BOOT_LAYOUT.md) before pairing a ker
   failure. In the 257-block fixture the second request loses its mapping
   after the first doorbell. The queue must have no outstanding bits, busy
   slots or unreleased buffers on return.
+- 0022 backports [ShengUfs slot length tracking](https://github.com/UniXNU/ShengUfs/commit/6f269e023aba97b9bb88d6904493bf62ea561a5b).
+  Validate every 4 KiB page before changing the mapping. Under the DPU lock,
+  replace the live pages, zero the retired tail and clean only this span.
+  Keep the existing 32 MiB slots and full-bank TLB synchronization. Apply
+  exactly one variant. The standard 0017 defines eight slots. With the
+  [external-display 0017](https://github.com/limingerf/UniXNU-tb710fu/pull/99),
+  the guarded variant covers 16 slots and includes the repeated last
+  page in the live span (up to 64 extra entries, bounded by the slot).
+  The host test runs the staged function through remap, shrink, unmap,
+  failed TLB sync and invalid input cases.
 
 The builder runs the command fixture twice, with the default 4 KiB flags
 and with the board's 16 KiB flag. These tests reproduce descriptor and

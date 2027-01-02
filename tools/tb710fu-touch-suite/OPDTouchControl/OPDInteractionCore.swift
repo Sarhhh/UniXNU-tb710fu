@@ -901,16 +901,279 @@ struct OPDLoginStatus: Equatable {
     }
 }
 
+// AppKit can deliver the ordinary system wake after the lock and display
+// notifications. The board exposes independent counts for the actual platform
+// restore and the final IOPM power callback, including cancelled transitions.
+struct OPDStandbyEdge: Equatable {
+    let lit: Bool
+    let entries, restores, powered: UInt32
+    // Older status records do not identify individual panel transitions.
+    let edges: UInt32?
+
+    init?(_ status: String) {
+        let fields = status.split(separator: " ")
+        guard fields.first == "v=1" else { return nil }
+        func counter(_ name: String) -> UInt32? {
+            let matches = fields.filter { $0.hasPrefix(name + "=") }
+            guard matches.count == 1 else { return nil }
+            return UInt32(matches[0].dropFirst(name.count + 1))
+        }
+        guard counter("v") == 1, counter("ready") == 1, counter("setup_err") == 0,
+              let off = counter("off"), off <= 1,
+              let e = counter("entries"), let r = counter("restores"),
+              let p = counter("powered") else { return nil }
+        lit = off == 0
+        edges = counter("edges")
+        entries = e
+        restores = r
+        powered = p
+    }
+
+    func resumed(after old: Self) -> Bool {
+        lit && entries == old.entries &+ 1 && restores == old.restores &+ 1 &&
+            powered == old.powered &+ 1
+    }
+}
+
+// The native lock remains immediate. Only a still-unlocked, idle desktop
+// may get an earlier hardware blank, before the WindowServer sleep curtain.
+struct OPDIdleReturn {
+    static let lead = 9
+    static let duration: TimeInterval = 5
+    let start: TimeInterval
+    let timeout: Int
+    let ticket: Int32
+    let lit: OPDStandbyEdge
+    let uid, audit: UInt32
+
+    init?(uid: UInt32, session: [String: Any]?, board: OPDStandbyEdge?, now: TimeInterval,
+          timeout: Int, inactive: TimeInterval?, allowed: Bool, ticket: Int32) {
+        guard allowed, (60...86400).contains(timeout), let inactive,
+              inactive >= Double(timeout - Self.lead) - 0.25,
+              inactive < Double(timeout - Self.lead) + 1.0,
+              let desktop = OPDPanelSleep(uid: uid, session: session, board: board, now: now),
+              desktop.board.edges != nil, (1...0x1fffffff).contains(ticket) else { return nil }
+        self.uid = uid
+        self.audit = desktop.audit
+        self.start = now
+        self.timeout = timeout
+        self.ticket = ticket
+        lit = desktop.board
+    }
+
+    var edge: UInt32 { lit.edges! &+ 1 }
+    var claimWord: UInt64 { (UInt64(edge) << 32) | 0x80000000 | UInt64(ticket) }
+    func word(off: Bool) -> UInt64 {
+        (UInt64(off ? lit.edges! : edge) << 32) | (UInt64(ticket) << 1) | (off ? 1 : 0)
+    }
+
+    func stillDark(_ board: OPDStandbyEdge?) -> Bool {
+        guard let board else { return false }
+        return !board.lit && board.edges == edge && board.entries == lit.entries &&
+            board.restores == lit.restores && board.powered == lit.powered
+    }
+
+    func owns(_ board: OPDStandbyEdge?, _ session: [String: Any]?) -> Bool {
+        guard stillDark(board), let session, session["kCGSSessionOnConsoleKey"] as? Bool == true,
+              session["kCGSessionLoginDoneKey"] as? Bool == true,
+              session["CGSSessionScreenIsLocked"] as? Bool != true,
+              OPDPanelSleep.number(session["kCGSSessionUserIDKey"]) == uid,
+              OPDPanelSleep.number(session["kCGSSessionAuditIDKey"]) == audit else { return false }
+        return true
+    }
+
+    func ready(now: TimeInterval, timeout: Int?, inactive: TimeInterval?, allowed: Bool) -> Bool {
+        guard allowed, timeout == self.timeout, let inactive,
+              now - start >= Self.duration - 0.01, now - start < 5.85 else { return false }
+        return inactive >= Double(self.timeout - Self.lead) + Self.duration - 0.3 &&
+            inactive < Double(self.timeout - 2)
+    }
+}
+
+// A dark pre-lock can finish while the outgoing GUI is blocked in the
+// console switch. Only acknowledge a stable loginwindow on this same OFF.
+struct OPDIdleLoginCheck {
+    enum Decision { case wait, stop, confirm }
+    let request: OPDIdleReturn
+    let start: TimeInterval
+    private var login: (audit: UInt32, since: TimeInterval)?
+
+    init(_ request: OPDIdleReturn, start: TimeInterval) {
+        self.request = request
+        self.start = start
+    }
+
+    mutating func observe(now: TimeInterval, current: OPDStandbyEdge?, phase: Int32,
+                          lockedUsers: [[String: Any]]?) -> Decision {
+        guard now >= start, now - start < 4.35, phase == 1,
+              request.stillDark(current) else { return .stop }
+        guard let users = lockedUsers, let audit = OPDPanelSleep.loginAudit(
+            users, uid: request.uid, audit: request.audit) else {
+            login = nil
+            return .wait
+        }
+        if let login {
+            guard login.audit == audit else { return .stop }
+            return now - login.since >= 0.16 ? .confirm : .wait
+        }
+        login = (audit, now)
+        return .wait
+    }
+}
+
+// A display sleep may leave the entire system running. The driver's ordinary
+// next-wake ticket expires after 45 seconds of awake time, even with the LCD
+// off. This lease is only for an already locked, parked console. It cannot
+// lock a desktop, switch users, or send the immediate LED-off command.
+struct OPDIdleDisplay: Equatable {
+    static let refreshAfter: TimeInterval = 30
+    let board: OPDStandbyEdge
+    let audit: UInt32
+
+    init?(board: OPDStandbyEdge?, users: [[String: Any]]?, uid: UInt32, now: TimeInterval,
+          immediate: Bool?, enabled: Bool) {
+        guard enabled, immediate == true, let board, !board.lit, board.edges != nil,
+              board.entries == board.restores, let users,
+              OPDLockPresentation.lockedConsole(users, uid: uid, now: now),
+              let owner = users.first(where: { $0["kCGSSessionOnConsoleKey"] as? Bool == true }),
+              let id = owner["kCGSSessionAuditIDKey"] as? NSNumber,
+              CFGetTypeID(id) == CFNumberGetTypeID(), id.uint32Value > 0,
+              id.doubleValue == Double(id.uint32Value) else { return nil }
+        self.board = board
+        audit = id.uint32Value
+    }
+
+    enum Result: Equatable { case armed, covered, changed, failed }
+
+    func parkWord(_ ticket: Int32) -> UInt64 {
+        (UInt64(board.edges!) << 32) | UInt64(ticket)
+    }
+
+    // Read phase last before replacing the lease. Repeating ARM on this
+    // kernel does not extend its deadline. Do not log or schedule work
+    // between the two writes. If ON won, keep the original cover intact.
+    func reserve(renewing: Bool, current: () -> OPDStandbyEdge?, phase: () -> Int32,
+                 send: (OPDLockPresentation.Command) -> Bool) -> Result {
+        guard current() == board else { return .changed }
+        switch phase() {
+        case 0: break
+        case 1 where renewing:
+            guard send(.release) else { return .failed }
+        case 2 where renewing: return .covered
+        default: return .failed
+        }
+        guard send(.arm) else { return .failed }
+        // If ON fell between the checks and ARM, don't leave the next
+        // unrelated screen cycle armed or switch the LEDs off after the fact.
+        let stillParked = current() == board
+        let state = phase()
+        if state == 2 { return .covered }
+        if state == 1 && stillParked { return .armed }
+        if state == 1 { _ = send(.release) }
+        return .changed
+    }
+}
+
+// One explicit tap can authorize one sleep, only after loginwindow took
+// over the same user's console. A resignation notification alone also
+// occurs while switching between two users, so it is insufficient.
+struct OPDPanelSleep {
+    enum Decision { case wait, cancel, sleep }
+    let uid, audit: UInt32
+    let board: OPDStandbyEdge
+    let start: TimeInterval
+    private var departed = false
+    private var resigned = false
+    private var login: (audit: UInt32, since: TimeInterval)?
+    private var finished = false
+
+    fileprivate static func number(_ value: Any?) -> UInt32? {
+        guard let n = value as? NSNumber, CFGetTypeID(n) == CFNumberGetTypeID(),
+              n.doubleValue == Double(n.uint32Value) else { return nil }
+        return n.uint32Value
+    }
+
+    init?(uid: UInt32, session: [String: Any]?, board: OPDStandbyEdge?, now: TimeInterval) {
+        guard uid > 0, let board, board.lit, board.entries == board.restores,
+              let session, session["kCGSSessionOnConsoleKey"] as? Bool == true,
+              session["kCGSessionLoginDoneKey"] as? Bool == true,
+              session["CGSSessionScreenIsLocked"] as? Bool != true,
+              Self.number(session["kCGSSessionUserIDKey"]) == uid,
+              let audit = Self.number(session["kCGSSessionAuditIDKey"]), audit > 0 else { return nil }
+        self.uid = uid
+        self.audit = audit
+        self.board = board
+        self.start = now
+    }
+
+    mutating func noteResignation() { resigned = true }
+
+    func unchangedDesktop(session: [String: Any]?, current: OPDStandbyEdge?) -> Bool {
+        !departed && !resigned && current == board &&
+            session?["kCGSSessionOnConsoleKey"] as? Bool == true &&
+            session?["kCGSessionLoginDoneKey"] as? Bool == true &&
+            session?["CGSSessionScreenIsLocked"] as? Bool != true &&
+            Self.number(session?["kCGSSessionUserIDKey"]) == uid &&
+            Self.number(session?["kCGSSessionAuditIDKey"]) == audit
+    }
+
+    // kCGSSessionOnConsoleKey is false on the departing desktop. The
+    // desktop's own ScreenIsLocked flag can disappear after a user switch.
+    mutating func observe(now: TimeInterval, current: OPDStandbyEdge?, covered: Bool,
+                          session: [String: Any]?, ready: Bool,
+                          lockedUsers: [[String: Any]]?) -> Decision {
+        guard !finished else { return .cancel }
+        finished = true
+        guard now >= start, now - start < 4.0, covered, current == board else { return .cancel }
+        let on = session?["kCGSSessionOnConsoleKey"] as? Bool
+        if on == false { departed = true }
+        if departed && on == true { return .cancel }
+        if !ready {
+            login = nil
+            finished = false
+            return .wait
+        }
+        guard on == false, session?["kCGSessionLoginDoneKey"] as? Bool == true,
+              Self.number(session?["kCGSSessionUserIDKey"]) == uid,
+              Self.number(session?["kCGSSessionAuditIDKey"]) == audit,
+              let users = lockedUsers,
+              let next = Self.loginAudit(users, uid: uid, audit: audit) else { return .cancel }
+        if let login {
+            guard next == login.audit else { return .cancel }
+            if now - login.since >= 0.13 { return .sleep }
+        } else {
+            login = (next, now)
+        }
+        finished = false
+        return .wait
+    }
+
+    fileprivate static func loginAudit(_ users: [[String: Any]], uid: UInt32, audit: UInt32) -> UInt32? {
+        let front = users.filter { $0["kCGSSessionOnConsoleKey"] as? Bool == true }
+        let owner = users.filter { Self.number($0["kCGSSessionAuditIDKey"]) == audit }
+        guard front.count == 1, let screen = front.first,
+              Self.number(screen["kCGSSessionUserIDKey"]) == 0,
+              screen["kCGSessionLoginDoneKey"] as? Bool == false,
+              let next = Self.number(screen["kCGSSessionAuditIDKey"]), next > 0, next != audit,
+              owner.count == 1, let old = owner.first,
+              Self.number(old["kCGSSessionUserIDKey"]) == uid,
+              old["kCGSessionLoginDoneKey"] as? Bool == true,
+              old["kCGSSessionOnConsoleKey"] as? Bool == false else { return nil }
+        return next
+    }
+}
+
 // A switch to loginwindow while powerd parks the display can cancel sleep.
 // Only a matching system resume plus a visible panel ends this hold.
 struct OPDSleepLockCycle {
     private var announced: TimeInterval?
+    private var beforeSleep: OPDStandbyEdge?
     private var eligible = false
     private var displayWake = false
     private var nativeRequested = false
     private(set) var resumed = false
     private(set) var generation: UInt64 = 0
-    enum Decision: Equatable { case ignore, wait, locked, lock, finish }
+    enum Decision: Equatable { case ignore, wait, locked, lock, direct, finish }
     static func immediate(_ value: Any?) -> Bool? {
         guard let n = value as? NSNumber, CFGetTypeID(n) == CFNumberGetTypeID(),
               ["s", "i", "l", "q", "S", "I", "L", "Q"].contains(String(cString: n.objCType)),
@@ -923,10 +1186,11 @@ struct OPDSleepLockCycle {
         return now >= start && now - start < 60
     }
 
-    mutating func announce(now: TimeInterval, eligible: Bool) -> Bool {
+    mutating func announce(now: TimeInterval, eligible: Bool, board: OPDStandbyEdge? = nil) -> Bool {
         guard !holdsSwitch(now: now) || resumed else { return false }
         generation &+= 1
         self.eligible = eligible
+        beforeSleep = eligible ? board : nil
         nativeRequested = false
         resumed = false
         displayWake = false
@@ -940,42 +1204,123 @@ struct OPDSleepLockCycle {
         return generation
     }
 
+    var pendingBoardWake: UInt64? {
+        beforeSleep != nil && !resumed ? generation : nil
+    }
+
+    func poweredResume(_ board: OPDStandbyEdge?) -> Bool {
+        guard let beforeSleep, let board else { return false }
+        return board.resumed(after: beforeSleep)
+    }
+
+    // A hint must not consume a real didWake on a dark wake, a cancelled
+    // sleep, a different cycle, or when the confirmed lock has gone away.
+    mutating func boardWake(_ ticket: UInt64, now: TimeInterval, board: OPDStandbyEdge?,
+                            covered: Bool, ownerLocked: Bool) -> UInt64? {
+        guard pendingBoardWake == ticket, covered, ownerLocked, poweredResume(board) else { return nil }
+        return systemWake(now: now)
+    }
+
     mutating func displayChanged(lit: Bool) { displayWake = lit }
 
     // Lock the existing session as soon as a real resume is in progress.
     // A native lock can be requested under the system curtain. Switching
     // consoles there can strand it. A dark wake alone must not light the LCD.
     mutating func takeNativeRequest(_ ticket: UInt64, now: TimeInterval, panelLit: Bool?,
-                                    owner: Bool, locked: Bool, immediate: Bool?, switching: Bool) -> Bool {
+                                    owner: Bool, locked: Bool, immediate: Bool?, switching: Bool,
+                                    directReady: Bool = false) -> Bool {
         guard ticket == generation, resumed, holdsSwitch(now: now), !nativeRequested,
               eligible, (panelLit ?? displayWake), owner, !locked, immediate == true,
-              !switching else { return false }
+              !switching, !directReady else { return false }
         nativeRequested = true
         return true
     }
 
     mutating func decide(_ ticket: UInt64, now: TimeInterval, panelLit: Bool?, visible: Bool,
                          owner: Bool, locked: Bool, immediate: Bool?, switching: Bool,
-                         settled: Bool) -> Decision {
+                         settled: Bool, directReady: Bool = false,
+                         coveredResume: OPDStandbyEdge? = nil) -> Decision {
         guard ticket == generation, resumed, holdsSwitch(now: now) else { return .ignore }
         // The LCD may still be physically dark while CG reports an active screen.
         guard (panelLit ?? displayWake), visible else { return .wait }
         // loginwindow can briefly report a lock which disappears on full wake.
         // Never redirect that transient lock. A visible unlocked session with
         // an explicit immediate requirement can be locked straight away.
-        if locked && !settled { return .wait }
+        // The console has to lock either way if the policy is still immediate
+        // and the same covered platform sleep completed. Do not spend two
+        // main-queue turns settling a lock already required on that wake.
+        if locked && !settled && !(owner && !switching && directReady && panelLit == true &&
+            immediate == true && poweredResume(coveredResume)) { return .wait }
         defer { end() }
         guard owner, !switching else { return .finish }
         if locked { return .locked }
-        return eligible && !nativeRequested && immediate == true ? .lock : .finish
+        guard eligible, !nativeRequested, immediate == true else { return .finish }
+        return directReady && panelLit == true ? .direct : .lock
+    }
+
+    // The login framework call has no result. A different sleep, an unlock
+    // or a session departure invalidates both the dispatch and its fallback.
+    enum Handoff: Equatable { case cancel, switchUser, locked, native }
+    func handoff(_ ticket: UInt64, owner: Bool, panelLit: Bool?, locked: Bool,
+                 immediate: Bool?, ready: Bool) -> Handoff {
+        guard generation == ticket, announced == nil, owner, panelLit == true else { return .cancel }
+        if locked { return .locked }
+        guard immediate == true else { return .cancel }
+        return ready ? .switchUser : .native
     }
 
     mutating func end() {
         announced = nil
+        beforeSleep = nil
         eligible = false
         resumed = false
         displayWake = false
         generation &+= 1
+    }
+}
+
+// A display ticket has no authority to lock or unlock a session. The kernel
+// owns the hard timeout. This state only decides when to reveal it early.
+struct OPDLockPresentation {
+    enum Command: Int32 { case release = 0, arm = 1, cover = 2, loginReady = 3 }
+    let ticket: Int32
+    private var departedAt: TimeInterval?
+    private(set) var switching = false
+
+    init(ticket: Int32) {
+        precondition((1...0x1fffffff).contains(ticket))
+        self.ticket = ticket
+    }
+
+    func word(_ command: Command) -> Int32 { (ticket << 2) | command.rawValue }
+
+    // IOConsoleLocked alone is also set during a sleep transition. Require
+    // the active user's lock flag or an actual expired lock deadline.
+    static func lockedConsole(_ users: [[String: Any]], uid: UInt32, now: TimeInterval) -> Bool {
+        guard uid != 0 else { return false }
+        let active = users.filter { $0["kCGSSessionOnConsoleKey"] as? Bool == true }
+        guard active.count == 1, let row = active.first,
+              row["kCGSessionLoginDoneKey"] as? Bool == true,
+              let id = row["kCGSSessionUserIDKey"] as? NSNumber, id.int64Value == Int64(uid) else {
+            return false
+        }
+        if row["CGSSessionScreenIsLocked"] as? Bool == true { return true }
+        guard let time = row["CGSSessionScreenLockedTime"] as? NSNumber,
+              CFGetTypeID(time) == CFNumberGetTypeID() else { return false }
+        return time.doubleValue > 0 && time.doubleValue <= now
+    }
+
+    mutating func beginSwitch() { switching = true }
+
+    mutating func canReveal(now: TimeInterval, onConsole: Bool?) -> Bool {
+        // Session resignation can precede a console change. A missing
+        // dictionary or a brief change of owner is not a completed switch.
+        guard switching, onConsole == false else {
+            departedAt = nil
+            return false
+        }
+        guard let first = departedAt else { departedAt = now; return false }
+        return now - first >= 0.16
     }
 }
 

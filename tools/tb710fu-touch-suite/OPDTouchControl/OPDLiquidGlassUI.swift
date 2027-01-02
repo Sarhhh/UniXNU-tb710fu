@@ -92,6 +92,7 @@ final class TouchControlStore: ObservableObject {
     var onToggleKeyboard: (() -> Void)?
     var onExternalKeyboardChanged: ((Bool) -> Void)?
     var onLockScreen: (() -> Void)?
+    var onPowerAction: ((OPDPanelPower) -> Void)?
     var onControlAction: ((String, String) -> Void)?
     var onBridgeStateSynced: (() -> Void)?
 
@@ -459,7 +460,6 @@ final class OPDGlassPanelController {
     private var globalMonitor: Any?
     private var localMonitor: Any?
     private weak var anchorButton: NSStatusBarButton?
-    private var measuredHeight: CGFloat = 282
     private let onVisibilityChanged: (Bool) -> Void
 
     var isVisible: Bool { panel.isVisible }
@@ -470,7 +470,7 @@ final class OPDGlassPanelController {
          onDismiss: @escaping () -> Void,
          onVisibilityChanged: @escaping (Bool) -> Void) {
         self.onVisibilityChanged = onVisibilityChanged
-        let initRect = NSRect(x: 0, y: 0, width: 348, height: 282)
+        let initRect = NSRect(origin: .zero, size: OPDPanelLayout.defaultBounds)
         panel = KeyableGlassPanel(
             contentRect: initRect,
             styleMask: [.borderless, .nonactivatingPanel],
@@ -484,13 +484,11 @@ final class OPDGlassPanelController {
         panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.assistiveTechHighWindow)) + 1)
         panel.collectionBehavior = [.canJoinAllSpaces, .transient, .fullScreenAuxiliary, .ignoresCycle]
 
-        var onHeight: ((CGFloat) -> Void)?
         let root = OPDPopoverView(
             store: store,
             telemetry: telemetry,
             onDismiss: onDismiss,
-            onOpenMainWindow: onOpenMainWindow,
-            onHeightChange: { h in onHeight?(h) }
+            onOpenMainWindow: onOpenMainWindow
         )
         hosting = NSHostingView(rootView: root)
         hosting.sizingOptions = []
@@ -498,16 +496,6 @@ final class OPDGlassPanelController {
         hosting.layer?.backgroundColor = NSColor.clear.cgColor
         panel.contentView = hosting
 
-        onHeight = { [weak self] newH in
-            Task { @MainActor [weak self] in
-                guard let self, newH > 120 else { return }
-                let targetH = ceil(newH)
-                if abs(targetH - self.measuredHeight) >= 1 {
-                    self.measuredHeight = targetH
-                    self.relayout()
-                }
-            }
-        }
     }
 
     func show(relativeTo button: NSStatusBarButton?) {
@@ -525,10 +513,15 @@ final class OPDGlassPanelController {
         installDismissMonitors()
     }
 
-    func hide() {
+    func hide(immediate: Bool = false) {
         removeDismissMonitors()
         onVisibilityChanged(false)
         guard panel.isVisible else { return }
+        if immediate {
+            panel.orderOut(nil)
+            anchorButton?.highlight(false)
+            return
+        }
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.12
             panel.animator().alphaValue = 0.0
@@ -541,20 +534,16 @@ final class OPDGlassPanelController {
     }
 
     private func relayout() {
-        let w: CGFloat = 348
         let scr = anchorButton?.window?.screen ?? NSScreen.main ?? NSScreen.screens.first
-        let maxH: CGFloat = scr.map { $0.visibleFrame.height - 16 } ?? 640
-        let h: CGFloat = min(max(measuredHeight, 220), maxH)
-
-        var x: CGFloat = 200
-        var y: CGFloat = 300
-        if let scr {
-            let vf = scr.visibleFrame
-            x = min(max(vf.maxX - w - 6, vf.minX + 6), vf.maxX - w - 6)
-            y = max(vf.maxY - h - 4, vf.minY + 10)
+        let visible = scr?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1024, height: 768)
+        let frame = OPDPanelLayout.frame(in: visible)
+        if hosting.rootView.availableSize != frame.size {
+            var root = hosting.rootView
+            root.availableSize = frame.size
+            hosting.rootView = root
         }
-        panel.setFrame(NSRect(x: round(x), y: round(y), width: w, height: h), display: true)
-        hosting.frame = NSRect(x: 0, y: 0, width: w, height: h)
+        panel.setFrame(frame, display: true)
+        hosting.frame = NSRect(origin: .zero, size: frame.size)
     }
 
     private func installDismissMonitors() {
@@ -574,6 +563,57 @@ final class OPDGlassPanelController {
     }
 }
 
+// Cover the old desktop frame during a system-sleep transition only. This
+// window owns no input or authentication UI and stays below system login UI.
+@MainActor
+private final class OPDSleepBackdrop {
+    private var panel: NSPanel?
+
+    func show() {
+        dismiss()
+        guard let screen = opdBuiltinNSScreen() else { return }
+        let cover = NSPanel(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel],
+                            backing: .buffered, defer: false)
+        cover.hidesOnDeactivate = false
+        cover.ignoresMouseEvents = true
+        cover.hasShadow = false
+        cover.isOpaque = true
+        cover.backgroundColor = .black
+        cover.level = .popUpMenu
+        cover.animationBehavior = .none
+        cover.collectionBehavior = [.canJoinAllSpaces, .transient, .fullScreenAuxiliary, .ignoresCycle]
+        cover.isReleasedWhenClosed = false
+        panel = cover
+        cover.orderFrontRegardless()
+        // On this board WindowServer can take over two seconds to begin
+        // display sleep. Retain the desktop background across a real off
+        // edge but bound it on cancelled sleep and on missing wake messages.
+        checkDescent(cover, remaining: 12)
+        expire(after: 45)
+    }
+
+    private func checkDescent(_ cover: NSPanel, remaining: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self, weak cover] in
+            guard let self, let cover, self.panel === cover else { return }
+            if OPDNativeSleepPolicy.panelLit() == false { return }
+            if remaining > 1 { self.checkDescent(cover, remaining: remaining - 1) }
+            else { self.dismiss() }
+        }
+    }
+
+    func expire(after seconds: TimeInterval = 4.5) {
+        guard let panel else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self, weak panel] in
+            if let panel, self?.panel === panel { self?.dismiss() }
+        }
+    }
+
+    func dismiss() {
+        panel?.orderOut(nil)
+        panel = nil
+    }
+}
+
 // -----------------------------------------------------------------------------
 // AppDelegate + Entry Point
 // -----------------------------------------------------------------------------
@@ -581,6 +621,7 @@ final class OPDGlassPanelController {
 @MainActor
 final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     private let store = TouchControlStore()
+    private var consoleDisplayObserver: OPDConsoleDisplayObserver?
     private let telemetry = OPDTelemetryStore()
     private var kbdController: OPDKeyboardController?
     private var focusMonitor: OPDFocusMonitor?
@@ -598,6 +639,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     private var screenSleepObserver: NSObjectProtocol?
     private var screenWakeObserver: NSObjectProtocol?
     private var powerObservers: [NSObjectProtocol] = []
+    private let sleepBackdrop = OPDSleepBackdrop()
     private var lockKeyboard: OPDLockKeyboard?
     private var penRefresh: LenovoPenRefresh?
 
@@ -748,6 +790,19 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             self?.kbdController?.hide(animated: false, manual: false)
             OPDUnlockDaemonClient.triggerLockScreen()
         }
+        store.onPowerAction = { [weak self] action in
+            guard let self, self.panelController?.isVisible == true,
+                  OPDNativeSleepPolicy.personalConsole(), !OPDNativeSleepPolicy.locked() else { return }
+            // No second button tap during the normal fade-out animation.
+            self.panelController?.hide(immediate: true)
+            if action == .lock {
+                self.store.onLockScreen?()
+                return
+            }
+            self.kbdController?.hide(animated: false, manual: false)
+            if action == .sleep { OPDUnlockDaemonClient.triggerPanelSleep() }
+            else { action.showSystemDialog() }
+        }
         store.onExternalKeyboardChanged = { [weak self] connected in
             guard let self, let kbd = self.kbdController else { return }
             kbd.notifyExternalKeyboardChanged(connected)
@@ -793,6 +848,9 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         }
         // Use .deliverImmediately (NOT default .coalesce) so distnoted never holds
         // com.apple.screenIsLocked until the user wakes/taps the native lock screen!
+        consoleDisplayObserver = OPDConsoleDisplayObserver()
+        OPDUnlockDaemonClient.startIdleObserver()
+        NSLog("OPD display observing=%d", consoleDisplayObserver == nil ? 0 : 1)
         dnc.addObserver(
             self,
             selector: #selector(handleScreenIsLockedNotification(_:)),
@@ -813,13 +871,17 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         for (name, sleeping) in [(NSWorkspace.willSleepNotification, true),
                                  (NSWorkspace.didWakeNotification, false)] {
             powerObservers.append(wsnc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                if sleeping {
-                    OPDUnlockDaemonClient.noteSystemWillSleep()
-                } else {
-                    OPDAudioIdleService.requestRelease()
-                    OPDUnlockDaemonClient.noteSystemDidWake()
-                }
                 MainActor.assumeIsolated {
+                    if sleeping {
+                        if OPDUnlockDaemonClient.noteSystemWillSleep() {
+                            OPDUnlockDaemonClient.armDisplayForSleep()
+                            self?.sleepBackdrop.show()
+                        }
+                    } else {
+                        OPDAudioIdleService.requestRelease()
+                        OPDUnlockDaemonClient.noteSystemDidWake()
+                        self?.sleepBackdrop.expire()
+                    }
                     self?.telemetry.penAssist.systemSleepChanged(sleeping)
                     self?.telemetry.audioOutput.polling.systemSleeping = sleeping
                 }
@@ -832,6 +894,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         ) { [weak self] _ in
             OPDAudioIdleService.requestRelease()
             MainActor.assumeIsolated {
+                self?.sleepBackdrop.dismiss()
                 self?.focusMonitor?.desktopSessionBecameActive()
                 if self?.focusMonitor?.isSessionScreenLocked() == false {
                     self?.kbdController?.desktopAudioRestored()
@@ -846,6 +909,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         ) { [weak self] _ in
             OPDUnlockDaemonClient.noteSessionResigned()
             MainActor.assumeIsolated {
+                self?.sleepBackdrop.dismiss()
                 self?.focusMonitor?.desktopSessionResigned()
                 self?.transitionController?.dismiss()
                 self?.kbdController?.hide(animated: false, manual: false)
@@ -865,9 +929,10 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             forName: NSWorkspace.screensDidWakeNotification,
             object: nil,
             queue: .main
-        ) { _ in
+        ) { [weak self] _ in
             OPDAudioIdleService.requestRelease()
             OPDUnlockDaemonClient.noteDisplayDidWake()
+            MainActor.assumeIsolated { self?.sleepBackdrop.expire() }
         }
         // Start checking at Ctrl+Cmd+Q. The system lock still needs to be confirmed.
         lockKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown]) { [weak self] ev in
@@ -932,6 +997,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func handleScreenIsLockedNotification(_ note: Notification) {
+        OPDUnlockDaemonClient.coverConfirmedLock()
         Task { @MainActor [weak self] in
             self?.focusMonitor?.screenLockChanged(true)
             self?.transitionController?.dismiss()
@@ -954,6 +1020,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
             self.focusMonitor?.screenLockChanged(false)
+            self.sleepBackdrop.dismiss()
             self.penRefresh?.setLocked(false)
             self.telemetry.setDesktopPaused("lock", false)
             OPDUnlockDaemonClient.resetLockSwitchLatch(source: "dist_screenIsUnlocked")
@@ -971,6 +1038,8 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        OPDUnlockDaemonClient.stopDisplayGuard()
+        consoleDisplayObserver = nil
         OPDAudioIdleService.requestRelease()
         lockKeyboard?.stop()
         penRefresh?.stop()

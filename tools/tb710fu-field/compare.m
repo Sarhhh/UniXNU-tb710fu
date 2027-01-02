@@ -152,15 +152,25 @@ static NSDictionary *standbyInterval(NSDictionary *x, NSDictionary *y, double st
     return out;
 }
 
-// Use only counters known to both endpoints. Reject wrap, partial records
-// and older formats independently of battery and backlight observations.
+// Each version has its own required set. Never combine different policies
+// or discard independent battery and backlight observations on failure.
 static NSDictionary *idleCounters(NSDictionary *a, NSDictionary *b) {
-    if (![counter(a, @"v") isEqual:@1] || ![counter(b, @"v") isEqual:@1]) return nil;
+    NSNumber *version = counter(a, @"v");
+    if (![version isEqual:counter(b, @"v")]) return nil;
+    NSArray *wide, *small;
+    if ([version isEqual:@2]) {
+        wide = @[@"csw"];
+        small = @[@"fast_up0", @"fast_up1", @"fast_up2", @"fast_up3", @"cpu_dark_long", @"cpu_dark_short",
+                  @"gpu_dark", @"burst_waits", @"quiet_waits", @"wifi_dark", @"ssc_dark"];
+    } else if ([version isEqual:@1]) {
+        wide = @[@"csw", @"idle_filtered", @"quantum_up", @"initiated_rises"];
+        small = @[@"lit_quiet_waits", @"short_frame_tails", @"cpu_dark_long", @"cpu_dark_short",
+                  @"sparse_samples", @"display_rises", @"gpu_dark", @"burst_waits", @"quiet_waits",
+                  @"wifi_dark", @"ssc_dark_long", @"ssc_dark_retry"];
+    } else {
+        return nil;
+    }
     NSMutableDictionary *d = [NSMutableDictionary dictionary];
-    NSArray *wide = @[@"csw", @"idle_filtered", @"quantum_up", @"initiated_rises"];
-    NSArray *small = @[@"lit_quiet_waits", @"short_frame_tails", @"cpu_dark_long", @"cpu_dark_short",
-                       @"sparse_samples", @"display_rises", @"gpu_dark", @"burst_waits", @"quiet_waits",
-                       @"wifi_dark", @"ssc_dark_long", @"ssc_dark_retry"];
     for (NSString *key in [wide arrayByAddingObjectsFromArray:small]) {
         const uint64_t max = [wide containsObject:key] ? (1ull << 53) - 1 : UINT32_MAX;
         NSNumber *left = unsignedField(a, key, max), *right = unsignedField(b, key, max);
@@ -437,6 +447,26 @@ static void idleTest(void) {
         NSDictionary *partial = idleInterval(left, b);
         assert(partial[@"idleStats"] == NSNull.null && [partial[@"gauge_loss_mah"] isEqual:@120]);
     }
+    NSDictionary *v2 = @{@"v":@2, @"csw":@4294967295ull, @"fast_up0":@0, @"fast_up1":@8,
+        @"fast_up2":@2, @"fast_up3":@1, @"cpu_dark_long":@4, @"cpu_dark_short":@3, @"gpu_dark":@6,
+        @"burst_waits":@0, @"quiet_waits":@100, @"wifi_dark":@0, @"ssc_dark":@8, @"cdc_dark_waits":@(-1)};
+    NSMutableDictionary *later = [v2 mutableCopy];
+    later[@"csw"] = @4294967298ull;
+    later[@"fast_up2"] = @5;
+    later[@"ssc_dark"] = @10;
+    NSDictionary *v2Counts = idleCounters(v2, later);
+    assert(v2Counts.count == 13 && [v2Counts[@"csw"] isEqual:@3] && [v2Counts[@"fast_up2"] isEqual:@3] &&
+           [v2Counts[@"ssc_dark"] isEqual:@2] && v2Counts[@"cdc_dark_waits"] == NSNull.null);
+    assert(!idleCounters(v2, stats) && !idleCounters(stats, v2));
+    later[@"v"] = @3;
+    assert(!idleCounters(later, later));
+    later[@"v"] = @2;
+    later[@"fast_up2"] = @1;
+    assert(!idleCounters(v2, later));
+    later[@"fast_up2"] = @4294967296ull;
+    assert(!idleCounters(v2, later));
+    [later removeObjectForKey:@"fast_up2"];
+    assert(!idleCounters(v2, later));
     [b removeObjectForKey:@"idleStats"];
     NSMutableDictionary *p = [@{@"v":@1, @"off":@0, @"edges":@6, @"awake_ms":@60000, @"dark_ms":@9000,
         @"failures":@1, @"keep":@0, @"keep_changes":@4, @"ready":@1, @"requests":@3, @"will":@4,

@@ -16,6 +16,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "Tb710fuBluetoothExtended.h"
+#include "qbt_transport.h"
 
 struct Tb710fuBtVscShim {
     uint8_t txBuf[2048];
@@ -24,6 +25,9 @@ struct Tb710fuBtVscShim {
     size_t txStreamRemain;
     bool txStreamChunk;
     bool txReady;
+
+    qbt_sco_stats sco;
+    bool scoDirty;
 
     Tb710fuBtExtended le;
     uint64_t submittedAt;
@@ -352,6 +356,18 @@ struct Tb710fuBtVscShim {
     void noteEvent(const uint8_t *ev, size_t len) {
         if (len < 4u) return;
         const uint8_t event = ev[1];
+        if (event == 0x2cu && len == 20u) { // Synchronous Connection Complete
+            if (ev[3] == 0) ++sco.linked;
+            else ++sco.rejected;
+            scoDirty = true;
+        } else if (event == 0x0fu && len == 7u && ev[3] != 0 &&
+                   isScoSetup(Tb710fuBtExtended::word(ev + 5))) {
+            ++sco.rejected;
+            scoDirty = true;
+        } else if (event == 0x10u && len == 4u) { // Hardware Error
+            ++sco.hw_error;
+            scoDirty = true;
+        }
         if (event == 0x0eu && len >= 7u && ev[6] == 0) {
             const uint16_t op = uint16_t(ev[4]) | (uint16_t(ev[5]) << 8);
             if (op == 0x2005u) hasRandomAddress = true;
@@ -610,6 +626,10 @@ struct Tb710fuBtVscShim {
         if (logPatch && evCapLen && evCapLen < sizeof(evCap)) evCap[evCapLen++] = b;
         ++f.pos;
         if (f.pos >= f.total) {
+            if (logPatch && f.hdr[0] == 3u) {
+                ++sco.rx;
+                scoDirty = true;
+            }
             if (logPatch && evCapLen >= 3u) noteEvent(evCap, evCapLen);
             f.pos = 0;
             f.total = 0;
@@ -682,6 +702,12 @@ struct Tb710fuBtVscShim {
     static bool isConnectionCommand(uint16_t opcode) {
         return opcode == 0x0405u || opcode == 0x0409u ||
                opcode == 0x200du || opcode == 0x2043u;
+    }
+
+    static bool isScoSetup(uint16_t opcode) {
+        // Add SCO, Setup/Accept Synchronous, Enhanced Setup/Accept.
+        return opcode == 0x0407u || opcode == 0x0428u || opcode == 0x0429u ||
+               opcode == 0x043du || opcode == 0x043eu;
     }
 
     size_t rxSpace() const { return sizeof(rxBuf) - rxLen; }
@@ -803,7 +829,7 @@ struct Tb710fuBtVscShim {
         }
     }
 
-    int pullFrame(uint32_t (*take)(uint8_t *, uint32_t)) {
+    int pullFrame(uint32_t (*take)(uint8_t *, uint32_t), bool blockSco = false) {
         if (txReady) return 1;
         // Don't consume a second host frame over an internal setup command.
         // The host can still reset a stalled controller after the bounded wait.
@@ -885,6 +911,17 @@ struct Tb710fuBtVscShim {
                     return 0;
                 }
                 if (le.pending.wire && !le.retired && opcode != 0x0c03) return 0;
+                if (blockSco && isScoSetup(opcode)) {
+                    // These asynchronous commands use Command Status. Do
+                    // not splice it into a partially received H4 frame or
+                    // consume a command whose reply cannot be queued yet.
+                    const uint8_t cs[] = {4, 15, 4, 0x0c, 1, txBuf[1], txBuf[2]};
+                    if (rxFramer.pos || deferredRxLen || !enqueueRx(cs, sizeof(cs))) return 0;
+                    ++sco.blocked;
+                    scoDirty = true;
+                    txHave = txNeed = 0;
+                    return 2;
+                }
                 if ((le.retired || Tb710fuBtExtended::legacyCommand(opcode)) &&
                     (rxSpace() < 8 || rxFramer.pos)) return 0;
                 sanitizeStandardCmd(opcode, txBuf + 4, txBuf[3]);
@@ -928,7 +965,18 @@ struct Tb710fuBtVscShim {
         return result > 0 && size_t(result) == expected;
     }
 
-    void consumeForwarded(bool written = true) {
+    void consumeForwarded(bool written = true, size_t rxDuringTx = 0) {
+        if (!txStreamChunk && txHave >= 4 && txBuf[0] == 3) {
+            if (written) {
+                ++sco.tx;
+                if (rxDuringTx) ++sco.overlap;
+            } else ++sco.tx_fail;
+            scoDirty = true;
+        } else if (written && !txStreamChunk && txHave >= 4 && txBuf[0] == 1 &&
+                   isScoSetup(Tb710fuBtExtended::word(txBuf + 1))) {
+            ++sco.setup;
+            scoDirty = true;
+        }
         if (le.staged.wire) {
             le.submitted(written);
             submittedAt = curTimeNs;

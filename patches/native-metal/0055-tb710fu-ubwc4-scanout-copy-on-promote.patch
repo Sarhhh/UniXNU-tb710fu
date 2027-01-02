@@ -8,18 +8,20 @@ or scissor-clipped passes never leave untouched tiles solid black. Also
 recognize TB710FU's native 3200x2000 (stride 12800) display geometry in
 nativeSize.
 
+Upstream-Ref: UniXNU/NativeMetal@2ff51c48d99817a3ae586108388e8a3af4cd219b
+
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -29887,7 +29887,7 @@
-             const NMV2PhysRange prevRange = baseTex->_physRange;
-             bool createdNewComp = false;
-             nm_v2_try_promote_ws_ubwc_texture(tex, (uint64_t)(uintptr_t)self, "ren", false, &createdNewComp);
+@@ -33642,7 +33642,7 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
+                 }
+                 return nil;
+             }
 -            if (createdNewComp && att.loadAction == MTLLoadActionLoad && baseTex->_layout == NM_LAYOUT_UBWC_4) {
 +            if (createdNewComp && att.loadAction != MTLLoadActionClear && baseTex->_layout == NM_LAYOUT_UBWC_4) {
                  nm_v2_copy_promoted_linear_to_ubwc(self, baseTex, prevLinear, prevRange);
              }
          }
-@@ -42718,7 +42718,8 @@
+@@ -47454,7 +47454,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
          //   DPU), pair it with `iosurface` in kernel `opd2404_note_ubwc_companion`, and store its
          //   IOSurfaceID in CFSTR("Opd2404UbwcSurfId") so both subsequent producer frames AND cross-
          //   process WindowServer/screencapture consumers bind the identical UBWC4 companion!
@@ -28,4 +30,4 @@ nativeSize.
 +                              (desc.width==3200u && desc.height==2000u && bpr==12800u);
          const BOOL ubwcScanoutSizeOk = nativeSize || (desc.width >= 512u && desc.height >= 512u && allocSize >= (1ULL << 20));
          const BOOL geomUbwcScanoutEligible =
-             (ubwcScanoutSizeOk && planeCount <= 1u && plane == 0u && !bindBiPlanarYCbCr &&
+             (surfId != 0u && ubwcScanoutSizeOk && planeCount <= 1u && plane == 0u && !bindBiPlanarYCbCr &&

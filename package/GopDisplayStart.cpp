@@ -18,6 +18,7 @@
 //
 // Nothing here is reachable unless the kernel is booted with tb710fu-gop=1.
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IODeviceMemory.h>
@@ -128,12 +129,20 @@ static OSData *tb710fu_display_edid(void)
 }
 extern "C" void tb710fu_gop_meta_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
 extern "C" IOService *native_legacy_display_allocate(void);
+extern "C" void tb710fu_ext_meta_init(void) __asm__("__GLOBAL__sub_I_Tb710fuExternalDisplay.cpp");
+extern "C" IOService *tb710fu_external_display_allocate(void);
 
 namespace {
 volatile uint32_t gGopStarted = 0;
 const OSMetaClass *gLegacyParent = nullptr;
 uintptr_t gLegacyVtable = 0;
 uint64_t *gLegacyTable = nullptr;
+uint64_t *gExtTable = nullptr;
+IOService *gExtProvider = nullptr;
+IOService *gExtDisplay = nullptr;
+bool gExtDtAttached = false;
+bool gExtDtRequested = false;
+IOLock *gExtDtLock = nullptr;
 
 // Resolve one live family vtable entry for this call site.
 //
@@ -226,7 +235,8 @@ extern "C" const OSMetaClass *native_tb710fu_legacy_parent(void)
     return gLegacyParent;
 }
 
-extern "C" void native_tb710fu_gop_adopt(void *object)
+// Both subclasses have the same audited slots but distinct implementations.
+static void adoptLegacyTable(void *object, uint64_t *&adopted)
 {
     if (!object || !gLegacyVtable) {
         return;
@@ -236,7 +246,7 @@ extern "C" void native_tb710fu_gop_adopt(void *object)
     if (!staticTable) {
         return;
     }
-    if (!gLegacyTable) {
+    if (!adopted) {
         uint64_t *table = (uint64_t *)IOMallocZero(sizeof(uint64_t) * TB710FU_GOP_SLOT_COUNT);
         if (!table) {
             printf("TB710FU GopDisplay: no memory for the adopted vtable, display left inert\n");
@@ -258,7 +268,7 @@ extern "C" void native_tb710fu_gop_adopt(void *object)
             uint64_t disc = ptrauth_blend_discriminator(&table[slot], tb710fu_gop_slot_diversity[slot]);
             table[slot] = (uint64_t)(uintptr_t)ptrauth_sign_unauthenticated(stripped, ptrauth_key_function_pointer, disc);
         }
-        gLegacyTable = table;
+        adopted = table;
         printf("TB710FU GopDisplay: adopted %u legacy + 6 base overrides (resigned at %p)\n",
                TB710FU_GOP_OWNED_COUNT, (void *)table);
     }
@@ -267,7 +277,35 @@ extern "C" void native_tb710fu_gop_adopt(void *object)
     // (ptrauth_string_discriminator("_ZTV15OSMetaClassBase")), confirmed in the
     // 26C5035r kernelcache: "movk x17,#0xcda1,lsl#48; autda x16,x17".
     uint64_t vdisc = ptrauth_blend_discriminator(object, 0xcda1u);
-    *(uintptr_t *)object = (uintptr_t)ptrauth_sign_unauthenticated(gLegacyTable, ptrauth_key_cxx_vtable_pointer, vdisc);
+    *(uintptr_t *)object = (uintptr_t)ptrauth_sign_unauthenticated(adopted, ptrauth_key_cxx_vtable_pointer, vdisc);
+}
+
+extern "C" void native_tb710fu_gop_adopt(void *object)
+{
+    adoptLegacyTable(object, gLegacyTable);
+}
+
+extern "C" void native_tb710fu_ext_adopt(void *object)
+{
+    adoptLegacyTable(object, gExtTable);
+}
+
+/* Deferred DT publication (UniXNU-sheng PR #332) is opt-in. By default
+ * WindowServer must see both framebuffers during boot enumeration. */
+extern "C" void tb710fu_ext_display_publish_dt(void)
+{
+    IOLockLock(gExtDtLock);
+    gExtDtRequested = true;
+    if (!gExtDtAttached && gExtProvider) {
+        IORegistryEntry *dtParent = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
+        if (dtParent) {
+            gExtProvider->setName("dispext0", gIODTPlane);
+            gExtDtAttached = gExtProvider->attachToParent(dtParent, gIODTPlane);
+            OSSafeReleaseNULL(dtParent);
+            printf("TB710FU ExtDisplay: published /arm-io/dispext0 (ok=%d)\n", gExtDtAttached ? 1 : 0);
+        }
+    }
+    IOLockUnlock(gExtDtLock);
 }
 
 // Qualified base calls in NativeLegacyDisplay.cpp are routed here: the live
@@ -344,6 +382,18 @@ extern "C" void native_legacy_parent_create_default_surface(void *display)
 {
     typedef void (*Fn)(void *);
     legacyEntry<Fn>(420)(display);
+}
+
+extern "C" bool native_legacy_parent_hotplug_notify(void *display, uint64_t state)
+{
+    if (!display || !gLegacyVtable) {
+        return false;
+    }
+    /* Slot 382 in 26C5035r is __ZN25IOMobileFramebufferLegacy14hotPlug_notifyEy
+     * (fixture VA 0xfffffe000ac2e954, div 0x786c). */
+    typedef void (*Fn)(void *, uint64_t);
+    legacyEntry<Fn>(382)(display, state);
+    return true;
 }
 
 /* The GOP range needs an owner, but not the global one. pl43 published it on
@@ -480,6 +530,66 @@ static IOService *publish_gop_memory(IOService *resources)
            (unsigned)video.v_height, (unsigned)video.v_rowBytes, (unsigned long long)bytes,
            provider->getName());
     return provider;
+}
+
+// The provider and the framebuffer stay alive across cable changes. A failed
+// external setup must not undo the already registered internal display.
+static void startExternalDisplay(IOService *resources)
+{
+    unsigned enabled = 1, disabled = 0;
+    (void)PE_parse_boot_argn("tb710fu-dp", &enabled, sizeof(enabled));
+    (void)PE_parse_boot_argn("tb710fu-dp-disable", &disabled, sizeof(disabled));
+    if (!enabled || disabled) return;
+    gExtDtLock = IOLockAlloc();
+    if (!gExtDtLock) return;
+
+    IORegistryEntry *armIo = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
+    IOService *provider = armIo ? allocate_gop_provider() : nullptr;
+    if (provider) provider->setName("TB710FUExternalProvider");
+    const bool attached = provider && provider->attach(resources);
+    const bool started = attached && provider->start(resources);
+    const char type[] = "ext-display-subsystem";
+    OSData *data = started ? OSData::withBytes(type, sizeof(type)) : nullptr;
+    bool inTree = false;
+    if (data && provider->setProperty("device_type", data)) {
+        provider->setProperty("external", kOSBooleanTrue);
+        provider->setName("dispext0", gIODTPlane);
+        inTree = provider->attachToParent(armIo, gIODTPlane);
+    }
+    OSSafeReleaseNULL(data);
+
+    IOService *display = inTree ? tb710fu_external_display_allocate() : nullptr;
+    if (display && display->init()) {
+        display->setProperty("IOClass", "IOMobileFramebuffer");
+        display->setProperty("IOMatchCategory", "IOMobileFramebuffer");
+        display->setProperty("IOProviderClass", provider->getMetaClass()->getClassName());
+        display->setProperty("external", kOSBooleanTrue);
+        display->setName("IOMobileFramebuffer");
+        SInt32 score = 0;
+        if (display->probe(provider, &score) == display && display->attach(provider)) {
+            if (display->start(provider)) {
+                // start() can synchronously register an already-trained sink.
+                IOLockLock(gExtDtLock);
+                gExtProvider = provider;
+                gExtDisplay = display;
+                if (!gExtDtRequested) provider->detachFromParent(armIo, gIODTPlane);
+                gExtDtAttached = gExtDtRequested;
+                IOLockUnlock(gExtDtLock);
+                armIo->release();
+                return;
+            }
+            display->detach(provider);
+        }
+    }
+    printf("TB710FU ExtDisplay: startup failed (provider=%d dt=%d)\n", started, inTree);
+    OSSafeReleaseNULL(display);
+    if (inTree) provider->detachFromParent(armIo, gIODTPlane);
+    if (started) provider->stop(resources);
+    if (attached) provider->detach(resources);
+    OSSafeReleaseNULL(provider);
+    OSSafeReleaseNULL(armIo);
+    IOLockFree(gExtDtLock);
+    gExtDtLock = nullptr;
 }
 
 /* pl47: the display-subsystem node CoreDisplay walks to find the panel.
@@ -644,7 +754,8 @@ extern "C" void native_tb710fu_gop_display_start(void)
         return;
     }
     tb710fu_gop_meta_init();
-    printf("TB710FU GopDisplay: NativeLegacyDisplay metaclass installed\n");
+    tb710fu_ext_meta_init();
+    printf("TB710FU GopDisplay: NativeLegacyDisplay + Tb710fuExternalDisplay metaclasses installed\n");
     OSReturn status = OSMetaClass::postModLoad(handle);
     if (status != kOSReturnSuccess) {
         printf("TB710FU GopDisplay: postModLoad failed %x\n", status);
@@ -761,6 +872,8 @@ extern "C" void native_tb710fu_gop_display_start(void)
         printf("TB710FU GopDisplay: registerService\n");
         display->registerService();
         printf("TB710FU GopDisplay: registered\n");
+
+        startExternalDisplay(resources);
     }
     display->release();
     resources->release();

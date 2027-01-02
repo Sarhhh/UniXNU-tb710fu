@@ -209,4 +209,15 @@ int main() {
     assert(!startup.update(Performance, true, true, ms));
     assert(startup.update(Balanced, true, true, ms));
     assert(!startup.update(Balanced, true, true, UINT64_MAX));
+    SubmitStartup train{};
+    assert(train.update(ms, 0, 1, true) == 1);
+    assert(train.update(101*ms, 100*ms, 1, true) == 2);
+    assert(train.update(113*ms, 12*ms, UINT32_MAX, true) == 2);
+    assert(train.update(121*ms, 8*ms, 1, true) == 0);
+    assert(train.update(420*ms, 299*ms, 8, true) == 0);
+    assert(train.update(720*ms, 300*ms, 2, true) == 2);
+    assert(!train.update(721*ms, ms, 5, false));
+    assert(train.update(722*ms, ms, 1, true) == 1);
+    assert(!train.update(3, 0, 5, true));  // backwards clock
+    assert(!train.update(4, UINT64_MAX, 0, true));
 }

@@ -276,6 +276,8 @@ extern "C" void tb710fu_dpu_ubwc_try_mark_written(unsigned,uint64_t,uint32_t,uin
 extern "C" int tb710fu_panel_fit_inset(uint32_t x, uint32_t y);
 extern "C" uint32_t tb710fu_dpu_ubwc_static_ctrl(void);
 extern "C" void tb710fu_dpu_ubwc_note_flip(bool,uint32_t);
+extern "C" bool tb710fu_panel_flip_enter(void);
+extern "C" void tb710fu_panel_flip_leave(void);
 struct NativeAdrenoSurfaceFenceInfo {{uint32_t global_submitted,global_retired,ring_done[2],surf_target[2],recovery_epoch,detail_state,flags;}};
 extern "C" bool native_adreno_surface_fence(uint64_t,uint64_t,uint64_t,NativeAdrenoSurfaceFenceInfo *) __attribute__((weak_import));
 extern "C" void native_adreno_register_display_wake(void (*)(void *),void *) __attribute__((weak_import));
@@ -1517,6 +1519,8 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        tbUbwcActive=false;\n'
          '    }\n'
          '    void flip(uint32_t iova,uint32_t stride,uint32_t sx=0,uint32_t sy=0,uint32_t sw=0,uint32_t sh=0,int slotIdx=-1) {\n'
+         '        // The external-only lease owns the panel pipes until CTL4 drains.\n'
+         '        if(!tb710fu_panel_flip_enter())return;\n'
          '        // Snapshot both dual-DSI INTF frame counters before CTL_FLUSH so latch\n'
          '        // completion proves both DSI0 (left) and DSI1 (right) stepped past this flip.\n'
          '        tbFlipFrame[0]=mdp[0x350acu/4u];\n'
@@ -1562,6 +1566,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        __asm__ volatile("dsb sy" ::: "memory");\n'
          '        for(unsigned c=0;c<tbDirectCtlCount;++c) mdp[tbDirectCtlFlush[c]/4u]=tbDirectFlushMask;\n'
          '        __asm__ volatile("dsb sy" ::: "memory");\n'
+         '        tb710fu_panel_flip_leave();\n'
          '    }\n'
          '    static void tbCountTransform(unsigned kind, bool handoff, uint32_t flags,\n'
          '                                 const uint32_t src[4], const uint32_t dst[4]) {\n'
@@ -2930,8 +2935,10 @@ def main():
 
     includes = [output, gop_dir, device / 'package', tree / '.cache/xnu-work/osfmk',
                 tree / '.cache/xnu-work/libkern']
+    ext_source = device / 'package/Tb710fuExternalDisplay.cpp'
     objects = []
-    for path, extra_flags in ((gen_display, ['-DNATIVE_LEGACY_MACOS=1']),):
+    for path, extra_flags in ((gen_display, ['-DNATIVE_LEGACY_MACOS=1']),
+                              (ext_source, ['-DNATIVE_LEGACY_MACOS=1'])):
         obj = output / (path.stem + '.o')
         command = adapter.compile_command(cpp_record, path, obj, includes, extra_flags)
         command = ['--target=arm64e-apple-ios27.0' if v.startswith('--target=') else v for v in command]
@@ -2941,7 +2948,7 @@ def main():
         if result.returncode:
             raise SystemExit(f'{path.name}:\n{result.stdout[-8000:]}')
         target.check_object(obj.read_bytes(), path.name)
-        if path.name == DISPLAY_SOURCE:
+        if path.name in (DISPLAY_SOURCE, ext_source.name):
             init = '__GLOBAL__sub_I_' + path.name
             late = obj.with_suffix('.late.o')
             defer_constructor(obj, late, init)
@@ -2950,60 +2957,63 @@ def main():
             bad = [line for line in undef.splitlines()
                    if 'IOMobileFramebuffer' in line or 'IOAV' in line or 'IOAVElement' in line]
             if bad:
-                raise SystemExit('Unexpected undefined IOMobileFramebuffer symbols:\n' + '\n'.join(bad))
+                raise SystemExit(f'{path.name}: unexpected undefined IOMobileFramebuffer symbols:\n' + '\n'.join(bad))
             obj = late
         objects.append(obj)
 
-    # Audit the compiled vtable slot by slot before the bootstrap is compiled: the
-    # owned set and the IOService slot indices come from what clang actually emitted.
-    data = objects[0].read_bytes()
-    sections, symbols = object_layout(data)
+    # Audit BOTH compiled vtables slot by slot (483 entries, full PAC diversity verification)
     count = len(abi['slots'])
-    entries = object_vtable(data, sections, symbols, '__ZTV19NativeLegacyDisplay', count)
-    if any(entry is None for entry in entries):
-        raise SystemExit('Owned vtable is not an exact authenticated-pointer array of 483 entries')
     diversities = [int(diversity, 16) for _, diversity in abi['slots']]
-    owned, guards, ioservice, failures = [], [], {}, []
-    ioservice_diversity = {}
     owned_labels = {abi['names'][name][0] if name in abi['names'] else name for name in abi['methods']}
-    for index, (symbol, discriminator) in enumerate(entries):
-        label = demangled_label(symbol)
-        if index < abi['base_slots']:
-            if label in IOSERVICE_SLOTS:
-                # pl43 owned these six IOService slots without checking them. The
-                # runtime re-signs their entries with tb710fu_gop_slot_diversity[index]
-                # because every call site builds its PAC modifier from that slot
-                # address and that 16-bit discriminator; if clang emitted anything
-                # else for the override, the very first virtual call through
-                # IOService (start/registerService/retain path) traps on the tablet.
-                if label in ioservice:
-                    raise SystemExit(f'IOService::{label} appears at slots '
-                                     f'{ioservice[label]} and {index}')
-                if not diversities[index]:
-                    raise SystemExit(f'IOService::{label} slot {index}: fixture has no diversity')
-                if discriminator != diversities[index]:
-                    failures.append(
-                        f'IOService::{label} slot {index}: compiled diversity '
-                        f'{discriminator:#x} != fixture {diversities[index]:#x}')
-                ioservice[label] = index
-                ioservice_diversity[label] = diversities[index]
-            continue
-        if discriminator != diversities[index] and index not in REBOUND_SLOTS:
-            failures.append(f'slot {index}: diversity {discriminator:#x} != {diversities[index]:#x}')
-        if label is not None and label in owned_labels:
-            owned.append(index)
-        else:
-            guards.append(index)
-    if failures:
-        raise SystemExit('\n'.join(failures[:8]))
     expected_owned = set(abi['methods'].values())
-    if set(owned) != expected_owned:
-        raise SystemExit(f'Owned slots {sorted(owned)} differ from the classified methods {sorted(expected_owned)}')
-    if len(set(owned) | set(guards)) != count - abi['base_slots']:
-        raise SystemExit('Legacy slot coverage is not exact')
-    for name in IOSERVICE_SLOTS:
-        if name not in ioservice:
-            raise SystemExit(f'IOService::{name} slot was not located in the owned vtable')
+
+    def audit_subclass_vtable(obj_path, vtable_sym, class_name):
+        data = obj_path.read_bytes()
+        sections, symbols = object_layout(data)
+        entries = object_vtable(data, sections, symbols, vtable_sym, count)
+        if any(entry is None for entry in entries):
+            raise SystemExit(f'{vtable_sym}: not an exact authenticated-pointer array of {count} entries')
+        s_owned, s_guards, s_ioservice, s_failures = [], [], {}, []
+        s_ioservice_div = {}
+        for index, (symbol, discriminator) in enumerate(entries):
+            label = demangled_label(symbol, class_name)
+            if index < abi['base_slots']:
+                if label in IOSERVICE_SLOTS:
+                    if label in s_ioservice:
+                        raise SystemExit(f'{vtable_sym}: IOService::{label} appears at slots '
+                                         f'{s_ioservice[label]} and {index}')
+                    if not diversities[index]:
+                        raise SystemExit(f'{vtable_sym}: IOService::{label} slot {index}: fixture has no diversity')
+                    if discriminator != diversities[index]:
+                        s_failures.append(
+                            f'{vtable_sym}: IOService::{label} slot {index}: compiled diversity '
+                            f'{discriminator:#x} != fixture {diversities[index]:#x}')
+                    s_ioservice[label] = index
+                    s_ioservice_div[label] = diversities[index]
+                continue
+            if discriminator != diversities[index] and index not in REBOUND_SLOTS:
+                s_failures.append(f'{vtable_sym} slot {index}: diversity {discriminator:#x} != {diversities[index]:#x}')
+            if label is not None and label in owned_labels:
+                s_owned.append(index)
+            else:
+                s_guards.append(index)
+        if s_failures:
+            raise SystemExit('\n'.join(s_failures[:8]))
+        if set(s_owned) != expected_owned:
+            raise SystemExit(f'{vtable_sym}: owned slots {sorted(s_owned)} differ from classified {sorted(expected_owned)}')
+        if len(set(s_owned) | set(s_guards)) != count - abi['base_slots']:
+            raise SystemExit(f'{vtable_sym}: legacy slot coverage is not exact')
+        for name in IOSERVICE_SLOTS:
+            if name not in s_ioservice:
+                raise SystemExit(f'{vtable_sym}: IOService::{name} slot was not located')
+        return s_owned, s_guards, s_ioservice, s_ioservice_div
+
+    owned, guards, ioservice, ioservice_diversity = audit_subclass_vtable(
+        objects[0], '__ZTV19NativeLegacyDisplay', 'NativeLegacyDisplay')
+    ext_owned, ext_guards, ext_ioservice, _ = audit_subclass_vtable(
+        objects[1], '__ZTV22Tb710fuExternalDisplay', 'Tb710fuExternalDisplay')
+    if sorted(ext_owned) != sorted(owned) or ext_ioservice != ioservice or len(ext_guards) != len(guards):
+        raise SystemExit('Tb710fuExternalDisplay vtable layout diverges from NativeLegacyDisplay')
 
     generate_traits(output / 'GopDisplayTraits.h', abi, sorted(owned), ioservice)
     # libTb710fuA750.a is force-loaded into the same kernel and defines the real
@@ -3033,7 +3043,9 @@ def main():
             raise SystemExit(f'Archive references an original family symbol: {original}')
     defined = subprocess.check_output(['xcrun', 'nm', '-g', '-U', '-n', *map(str, objects)], text=True)
     for symbol in ('__ZTV19NativeLegacyDisplay', '__ZN19NativeLegacyDisplay10gMetaClassE',
-                   'native_tb710fu_legacy_parent', 'native_tb710fu_gop_display_start'):
+                   '__ZTV22Tb710fuExternalDisplay', '__ZN22Tb710fuExternalDisplay10gMetaClassE',
+                   'native_tb710fu_legacy_parent', 'native_tb710fu_gop_display_start',
+                   'native_tb710fu_ext_adopt', 'tb710fu_external_display_allocate'):
         if defined.count(symbol) != 1:
             raise SystemExit(f'{symbol} is not defined exactly once in the archive')
 

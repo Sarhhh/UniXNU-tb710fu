@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Phase M3: Compact Clear Liquid Glass Menu Bar Popover (<= 295 pt, zero scroll in landscape)
-// and shared demand-driven OPDTelemetryStore.
+// Touch-sized menu bar panel and shared demand-driven OPDTelemetryStore.
 
 import AppKit
 import Combine
@@ -600,24 +599,39 @@ struct OPDBatteryLimitBar: View {
             ZStack(alignment: .leading) {
                 Capsule()
                     .fill(Color.white.opacity(0.22))
-                    .frame(height: 5)
+                    .frame(height: 7)
                 Capsule()
                     .fill(fillColor.opacity(0.95))
-                    .frame(width: max(w * socFrac, 4), height: 5)
+                    .frame(width: max(w * socFrac, 5), height: 7)
                 if limitOn {
                     Rectangle()
                         .fill(Color.yellow)
-                        .frame(width: 2, height: 9)
+                        .frame(width: 2, height: 11)
                         .offset(x: max(0, min(w - 2, w * limFrac - 1)))
                 }
             }
-            .frame(height: 9)
+            .frame(height: 11)
         }
-        .frame(height: 9)
+        .frame(height: 11)
     }
 }
 
-// MARK: - Main Slim Menu Bar Popover (<= 295 pt, Crystal-Clear Liquid Glass)
+// MARK: - Touch panel. Use points so the window and hit regions scale together.
+
+enum OPDPanelLayout {
+    static let inset: CGFloat = 12
+    static let gap: CGFloat = 8
+    static let actionHeight: CGFloat = 48
+    static let entryHeight: CGFloat = 44
+    static let defaultBounds = CGSize(width: 464, height: 472)
+
+    static func frame(in visible: CGRect) -> CGRect {
+        let w = min(defaultBounds.width, max(1, floor(visible.width - 12)))
+        let h = min(defaultBounds.height, max(1, floor(visible.height - 16)))
+        return CGRect(x: floor(visible.maxX - w - 6),
+                      y: floor(visible.maxY - h - 4), width: w, height: h)
+    }
+}
 
 @available(macOS 26.0, *)
 struct OPDPopoverView: View {
@@ -625,7 +639,7 @@ struct OPDPopoverView: View {
     @ObservedObject var telemetry: OPDTelemetryStore
     let onDismiss: () -> Void
     let onOpenMainWindow: (OPDControlCenterSection) -> Void
-    let onHeightChange: (CGFloat) -> Void
+    var availableSize = OPDPanelLayout.defaultBounds
 
     private var s: OPDCoreTelemetrySample { telemetry.sample }
     private var recent40: [OPDTelemetryHistoryPoint] { Array(telemetry.history.suffix(40)) }
@@ -635,27 +649,53 @@ struct OPDPopoverView: View {
     }
 
     var body: some View {
-        GlassEffectContainer(spacing: 7) {
-            VStack(spacing: 7) {
-                // 1. Power & Battery
+        VStack(spacing: OPDPanelLayout.gap + 4) {
+            GlassEffectContainer(spacing: 6) {
+                if availableSize.height < OPDPanelLayout.defaultBounds.height {
+                    ScrollView(.vertical) { details }
+                        .scrollBounceBehavior(.basedOnSize)
+                } else {
+                    details
+                }
+            }
+            .clipped()
+            GlassEffectContainer(spacing: 6) { powerActions }
+        }
+        .padding(OPDPanelLayout.inset)
+        .frame(width: availableSize.width, height: availableSize.height)
+        .environment(\.colorScheme, .dark)
+    }
+
+    private var details: some View {
+        VStack(spacing: OPDPanelLayout.gap) {
+            // Reserve the same area while telemetry starts and when USB
+            // changes, so controls never move beneath a finger.
+            VStack(spacing: OPDPanelLayout.gap) {
                 powerCard
-                if s.tbPower {
+                if s.tbPower || !s.kernelAvailable {
                     tbLiveCard
-                } else if s.kernelAvailable {
+                } else {
                     socCard
                     frameAndWifiCard
                 }
-                healthAndEntryRow
-                boardControls
             }
+            .frame(height: 224)
+            healthAndEntryRow
+            boardControls
         }
-        .padding(8)
-        .frame(width: 348)
-        .fixedSize(horizontal: true, vertical: true)
-        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
-            onHeightChange(h)
-        }
-        .environment(\.colorScheme, .dark)
+    }
+
+    private var panelLevel: String {
+        if !s.kernelAvailable { return "剩余电量 —" }
+        if s.tbPower && s.usbOnline { return s.batteryDetailText }
+        if s.tbPower { return s.batValid ? "剩余电量 \(s.socPct)%" : "剩余电量 —" }
+        return String(format: "%d%% · %d mA · %.2f V", Int(s.socPct), s.ibatMa, Double(s.vbatMv) / 1000)
+    }
+
+    private var panelSource: String {
+        if s.usbOnline && s.tbPower { return s.tbContractText }
+        guard s.batteryPowerValid else { return "电流 — · 电压 —" }
+        return String(format: "电流 %d mA · 电压 %.2f V", s.ibatMa, Double(s.vbatMv) / 1000)
     }
 
     private var powerCard: some View {
@@ -663,29 +703,30 @@ struct OPDPopoverView: View {
         let charging = s.tbPower ? s.batteryCharging : (s.usbOnline && !s.dischg && !s.chgLimitPaused)
         let watts = recent40.map(\.powerW).filter(\.isFinite)
         let peak = max(watts.map { abs($0) }.max() ?? 4.0, 4.0)
-        return VStack(spacing: 5) {
+        return VStack(spacing: 7) {
             HStack(alignment: .center, spacing: 8) {
-                VStack(alignment: .leading, spacing: 1) {
-                    HStack(spacing: 4) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
                         Image(systemName: charging ? "bolt.batteryblock.fill" : "battery.75percent")
-                            .font(.system(size: 10.5, weight: .semibold))
+                            .font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(charging ? .green : .white.opacity(0.85))
-                        Text(s.tbPower ? "电池 \(s.batteryNetText)" : String(format: "%.2f W", powerW))
-                            .font(.system(size: 16, weight: .bold, design: .rounded).monospacedDigit())
+                        Text(s.tbPower || !s.kernelAvailable ? "电池 \(s.batteryNetText)" : String(format: "%.2f W", powerW))
+                            .font(.system(size: 21, weight: .bold, design: .rounded).monospacedDigit())
                             .foregroundStyle(.white)
                             .shadow(color: .black.opacity(0.28), radius: 2, y: 0.5)
                         if s.tbPower {
                             Text(s.batteryStateText)
-                                .font(.system(size: 10, weight: .medium))
+                                .font(.system(size: 13, weight: .medium))
                                 .foregroundStyle(.white.opacity(0.85))
                         }
                     }
                     .lineLimit(1)
                     .minimumScaleFactor(0.82)
-                    Text(s.tbPower ? s.batteryDetailText : "\(s.socPct)% · \(s.ibatMa) mA · \(String(format: "%.2fV", Double(s.vbatMv) / 1000.0))")
-                        .font(.system(size: 10, weight: .medium).monospacedDigit())
+                    Text(panelLevel)
+                        .font(.system(size: 13, weight: .medium).monospacedDigit())
                         .foregroundStyle(.white.opacity(0.78))
                         .lineLimit(1)
+                        .minimumScaleFactor(0.82)
                 }
                 Spacer(minLength: 4)
                 OPDSparklineView(
@@ -694,11 +735,11 @@ struct OPDPopoverView: View {
                     minVal: s.tbPower ? -peak : 0,
                     maxVal: peak
                 )
-                .frame(width: 112, height: 26)
+                .frame(width: availableSize.width * 0.28, height: 36)
             }
-            if s.tbPower && s.usbOnline {
-                Text(s.tbContractText)
-                    .font(.system(size: 10, weight: .medium).monospacedDigit())
+            if s.tbPower || !s.kernelAvailable {
+                Text(panelSource)
+                    .font(.system(size: 13, weight: .medium).monospacedDigit())
                     .foregroundStyle(.white.opacity(0.9))
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
@@ -711,20 +752,20 @@ struct OPDPopoverView: View {
                 charging: charging
             )
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .glassEffect(.clear.tint(kCCGlassTint), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .padding(.horizontal, 16)
+        .padding(.vertical, 11)
+        .glassEffect(.clear.tint(kCCGlassTint), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
     }
 
     private var tbLiveCard: some View {
-        VStack(spacing: 5) {
+        VStack(spacing: 7) {
             HStack {
-                Label(s.tbProcessorText, systemImage: "cpu")
+                Label(s.tbPower ? s.tbProcessorText : "CPU — · GPU —", systemImage: "cpu")
                 Spacer()
-                Text(s.tbModeText)
+                Text(s.tbPower ? s.tbModeText : "等待数据")
             }
             HStack {
-                Label("↓\(fmtRate(s.wifiRxBps / 1024)) · ↑\(fmtRate(s.wifiTxBps / 1024))", systemImage: "wifi")
+                Label(s.tbPower ? "↓\(fmtRate(s.wifiRxBps / 1024)) · ↑\(fmtRate(s.wifiTxBps / 1024))" : "↓— · ↑—", systemImage: "wifi")
                 Spacer()
                 Text(s.tbTemperatureText)
             }
@@ -733,18 +774,20 @@ struct OPDPopoverView: View {
                 onOpenMainWindow(.pen)
             } label: {
                 TBPenAccessoryView(telemetry: telemetry, compact: true)
+                    .frame(maxWidth: .infinity, minHeight: OPDPanelLayout.entryHeight)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityHint("打开手写笔设置")
         }
-        .font(.system(size: 11, weight: .medium).monospacedDigit())
+        .font(.system(size: 14, weight: .medium).monospacedDigit())
         .foregroundStyle(.white.opacity(0.92))
         .lineLimit(1)
         .minimumScaleFactor(0.8)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .glassEffect(.clear.tint(kCCGlassTint), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .padding(.horizontal, 16)
+        .padding(.top, 12)
+        .padding(.bottom, 4)
+        .glassEffect(.clear.tint(kCCGlassTint), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
     }
 
     private var socCard: some View {
@@ -752,11 +795,11 @@ struct OPDPopoverView: View {
         return VStack(spacing: 4) {
             HStack {
                 Label("SoC 频率", systemImage: "cpu")
-                    .font(.system(size: 10.5, weight: .semibold))
+                    .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.white.opacity(0.88))
                 Spacer()
                 Text(s.tsensMaxC > -50 ? String(format: "峰值 %.1f°C", s.tsensMaxC) : "TSENS --")
-                    .font(.system(size: 10, weight: .semibold, design: .rounded).monospacedDigit())
+                    .font(.system(size: 12, weight: .semibold, design: .rounded).monospacedDigit())
                     .foregroundStyle(tColor)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 1.5)
@@ -778,11 +821,11 @@ struct OPDPopoverView: View {
         return VStack(alignment: .leading, spacing: 2) {
             HStack {
                 Text(label)
-                    .font(.system(size: 9.5, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.white.opacity(0.75))
                 Spacer()
                 Text(mhz >= 1000 ? String(format: "%.2fG", Double(mhz) / 1000.0) : "\(mhz)M")
-                    .font(.system(size: 9.5, weight: .semibold, design: .rounded).monospacedDigit())
+                    .font(.system(size: 12, weight: .semibold, design: .rounded).monospacedDigit())
                     .foregroundStyle(.white)
             }
             GeometryReader { geo in
@@ -805,11 +848,11 @@ struct OPDPopoverView: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack {
                     Text("\(s.dpuRefreshHz)Hz")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.9))
                     Spacer()
                     Text(s.fbPerfActive ? String(format: "P99 %.1fms", s.frameP99Ms) : "未采样")
-                        .font(.system(size: 9.5, weight: .medium, design: .rounded).monospacedDigit())
+                        .font(.system(size: 12, weight: .medium, design: .rounded).monospacedDigit())
                         .foregroundStyle(!s.fbPerfActive ? .white.opacity(0.55) : (s.frameP99Ms > budgetMs * 1.15 ? .orange : .white.opacity(0.8)))
                 }
                 Canvas { ctx, size in
@@ -841,11 +884,11 @@ struct OPDPopoverView: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack {
                     Text("Wi-Fi")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.9))
                     Spacer()
                     Text("↓\(fmtRate(rxKB)) ↑\(fmtRate(txKB))")
-                        .font(.system(size: 9, weight: .medium, design: .rounded).monospacedDigit())
+                        .font(.system(size: 12, weight: .medium, design: .rounded).monospacedDigit())
                         .foregroundStyle(.white.opacity(0.8))
                         .lineLimit(1)
                 }
@@ -863,27 +906,14 @@ struct OPDPopoverView: View {
     }
 
     var healthAndEntryRow: some View {
-        HStack(spacing: 6) {
-            if s.tbPower {
+        HStack(spacing: OPDPanelLayout.gap) {
+            if s.tbPower || !s.kernelAvailable {
                 Label(s.dpuRefreshHz > 0 ? "\(s.dpuRefreshHz) Hz" : "内屏", systemImage: "display")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .padding(.horizontal, 8).frame(height: 28)
+                    .font(.system(size: 14, weight: .medium).monospacedDigit())
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .frame(maxWidth: .infinity, minHeight: OPDPanelLayout.entryHeight)
                     .glassEffect(.clear.tint(kCCGlassTint), in: .capsule)
-                if let lock = store.onLockScreen {
-                    Button(action: lock) {
-                        Label("锁屏", systemImage: "lock.fill")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .lineLimit(1)
-                            .fixedSize()
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 9)
-                            .frame(height: 28)
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .glassEffect(.clear.tint(kCCGlassTint).interactive(), in: .capsule)
-                    .help("立即锁屏")
-                }
             } else {
             // 7-channel SMMU LED strip
             HStack(spacing: 3.5) {
@@ -899,36 +929,33 @@ struct OPDPopoverView: View {
                 }
                 if s.smmuErrCount > 0 {
                     Text("ERR \(s.smmuErrCount)")
-                        .font(.system(size: 9, weight: .bold).monospacedDigit())
+                        .font(.system(size: 11, weight: .bold).monospacedDigit())
                         .foregroundStyle(.red)
                         .lineLimit(1)
                         .fixedSize()
                 } else {
                     Text("SMMU")
-                        .font(.system(size: 9, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.82))
                         .lineLimit(1)
                         .fixedSize()
                 }
             }
             .padding(.horizontal, 8)
-            .frame(height: 28)
+            .frame(maxWidth: .infinity, minHeight: OPDPanelLayout.entryHeight)
             .glassEffect(.clear.tint(kCCGlassTint), in: .capsule)
 
             }
-            Spacer(minLength: 2)
-
             Button {
                 onDismiss()
                 onOpenMainWindow(.overview)
             } label: {
-                Label("完整面板…", systemImage: "gauge.with.dots.needle.67percent")
-                    .font(.system(size: 10.5, weight: .semibold))
+                Label("完整面板", systemImage: "gauge.with.dots.needle.67percent")
+                    .font(.system(size: 14, weight: .semibold))
                     .lineLimit(1)
-                    .fixedSize()
+                    .minimumScaleFactor(0.82)
                     .foregroundStyle(.white)
-                    .padding(.horizontal, 9)
-                    .frame(height: 28)
+                    .frame(maxWidth: .infinity, minHeight: OPDPanelLayout.entryHeight)
                     .contentShape(Capsule())
             }
             .buttonStyle(.plain)
@@ -938,13 +965,12 @@ struct OPDPopoverView: View {
                 onDismiss()
                 onOpenMainWindow(.touch)
             } label: {
-                Label("设置…", systemImage: "gearshape.fill")
-                    .font(.system(size: 10.5, weight: .semibold))
+                Label("设置", systemImage: "gearshape.fill")
+                    .font(.system(size: 14, weight: .semibold))
                     .lineLimit(1)
-                    .fixedSize()
+                    .minimumScaleFactor(0.82)
                     .foregroundStyle(.white)
-                    .padding(.horizontal, 9)
-                    .frame(height: 28)
+                    .frame(maxWidth: .infinity, minHeight: OPDPanelLayout.entryHeight)
                     .contentShape(Capsule())
             }
             .buttonStyle(.plain)
@@ -955,17 +981,26 @@ struct OPDPopoverView: View {
     private func tile(_ label: String, _ icon: String, _ on: Bool, action: @escaping (Bool) -> Void) -> some View {
         Button { action(!on) } label: {
             Label(label, systemImage: icon)
-                .font(.system(size: 11, weight: .medium))
-                .frame(maxWidth: .infinity, minHeight: 34)
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+                .minimumScaleFactor(0.82)
+                .frame(maxWidth: .infinity, minHeight: OPDPanelLayout.actionHeight)
+                // The glass container can coalesce tints. Paint the selected
+                // state inside this label, leaving the shared material neutral.
+                .background {
+                    if on { Capsule().fill(Color.blue.opacity(0.78)).padding(1) }
+                }
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .glassEffect(.clear.tint(on ? .blue.opacity(0.68) : kCCGlassTint).interactive(), in: .capsule)
+        .glassEffect(.clear.tint(kCCGlassTint).interactive(), in: .capsule)
         .accessibilityValue(on ? "已开启" : "已关闭")
     }
 
-    private var boardControls: some View {
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3), spacing: 6) {
+    var boardControls: some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: OPDPanelLayout.gap), count: 3),
+                  spacing: OPDPanelLayout.gap) {
             tile("自动亮度", "sun.max", telemetry.alsEnable, action: telemetry.setAlsEnable)
             tile("自动旋转", "rotate.right", store.autoRotateEnable && !store.rotationLocked) { enabled in
                 if enabled { store.bridge.setRotationLockedValue(false) }
@@ -976,6 +1011,35 @@ struct OPDPopoverView: View {
             tile("手写笔", "pencil.tip", telemetry.pen) { telemetry.setAccessory("pen", $0) }
             tile("熄屏联网", "wifi", !telemetry.hallEnable) { telemetry.setHallEnable(!$0) }
         }
+    }
+
+    var powerActions: some View {
+        HStack(spacing: OPDPanelLayout.gap) {
+            ForEach(OPDPanelPower.allCases, id: \.self) { action in
+                Button {
+                    store.onPowerAction?(action)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: action.symbol)
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(action == .shutdown ? Color(red: 1, green: 0.49, blue: 0.45) : .white)
+                        Text(action.label)
+                            .font(.system(size: 14, weight: .semibold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.84)
+                    }
+                    .foregroundStyle(.white)
+                    .frame(minWidth: 0, maxWidth: .infinity, minHeight: OPDPanelLayout.actionHeight)
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .glassEffect(.clear.tint(kCCGlassTint).interactive(), in: .capsule)
+                .accessibilityLabel(action.label)
+                .accessibilityHint(action.hint)
+                .help(action.hint)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private func fmtRate(_ kbps: Double) -> String {

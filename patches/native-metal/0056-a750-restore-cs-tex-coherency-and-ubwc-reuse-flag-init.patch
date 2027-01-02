@@ -17,9 +17,11 @@ Two regressions entered in NativeMetal f99ddcd (24d1597 -> 7b8620c) on Adreno A7
    `layout == ImageLayout::Ubwc4` so `ensure_ubwc_flag_init` initializes the flag
    plane on the GPU timeline (and elides in O(1) on full `MTLLoadActionClear`).
 
+Upstream-Ref: UniXNU/NativeMetal@2ff51c48d99817a3ae586108388e8a3af4cd219b
+
 --- a/cpp/pm4-a740/src/emitter.cpp
 +++ b/cpp/pm4-a740/src/emitter.cpp
-@@ -1334,7 +1334,21 @@
+@@ -1575,7 +1575,21 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
          for (const auto &rel : rspan) {
              if ((rel.access_flags & 2u) != 0u &&
                  rel.resource_index < hdr.resource_count &&
@@ -42,27 +44,35 @@ Two regressions entered in NativeMetal f99ddcd (24d1597 -> 7b8620c) on Adreno A7
                  return true;
              }
          }
-@@ -1358,7 +1372,7 @@
-                     const uint32_t rh = static_cast<uint32_t>(nc.inline_args[2] & 0xFFFFFFFFu);
-                     if ((rh & 64u) != 0u) return false;
+@@ -1604,7 +1618,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+                         return false;
+                     }
                      if (!a740_ubwc_uche_ok && (rh & 2u) != 0u) return false;
 -                    if (limits.chip_id == NM_ADRENO750_CHIP_ID && (rh & 8u) != 0u) return false;
 +                    if (limits.chip_id == NM_ADRENO750_CHIP_ID && (rh & 1u) != 0u) return false;
                      continue;
                  }
                  case NM_CMD_SIGNAL_FENCE:
-@@ -1368,7 +1382,9 @@
+@@ -1614,14 +1628,16 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                      }
                      return false;
                  case NM_CMD_DISPATCH_COMPUTE:
 -                    return a740_ubwc_uche_ok || !cs_cmd_touches_ubwc(j);
-+                    return a740_ubwc_uche_ok ||
-+                           (!cs_cmd_touches_ubwc(j) &&
++                    return a740_ubwc_uche_ok || (!cs_cmd_touches_ubwc(j) &&
 +                            (limits.chip_id != NM_ADRENO750_CHIP_ID || !cs_cmd_reads_or_writes_tex(j)));
+                 case NM_CMD_DISPATCH_COMPUTE_INDIRECT:
+                     // Indirect args buffer writes always emit a `rh & 64u` (INDIRECT_READ)
+                     // barrier, which returned false above (and is excluded at the caller).
+                     // When no INDIRECT_READ barrier intervenes, CP's indirect args buffer is
+                     // already clean in DDR and shader SSBOs remain L2-UCHE coherent.
+                     return !sDisableCsIndUcheLookahead &&
+-                           (a740_ubwc_uche_ok || !cs_cmd_touches_ubwc(j));
++                           (a740_ubwc_uche_ok || (!cs_cmd_touches_ubwc(j) &&
++                            (limits.chip_id != NM_ADRENO750_CHIP_ID || !cs_cmd_reads_or_writes_tex(j))));
                  default:
                      return false;
              }
-@@ -10502,7 +10518,7 @@
+@@ -10963,7 +10979,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                      !writer.in_pass() &&
                      dst_is_sp_only_or_generic &&
                      (res_hints & 64u) == 0u &&
@@ -73,22 +83,21 @@ Two regressions entered in NativeMetal f99ddcd (24d1597 -> 7b8620c) on Adreno A7
                      next_work_is_direct_compute(ci)) {
 --- a/cpp/pm4-a740/src/ib_writer.cpp
 +++ b/cpp/pm4-a740/src/ib_writer.cpp
-@@ -1567,9 +1567,9 @@
+@@ -1588,9 +1588,9 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
             (((resource_hints & 8u) != 0u) &&
              heap_ok_for_sp && (!dirty_non_buf || allow_a740_ubwc_uche)) ||
             (((resource_hints & 16u) != 0u) && !dirty_non_buf))) ||
--         (!sDisableCsTexUche &&
--          ((((resource_hints & 1u) != 0u) && ((resource_hints & 8u) == 0u) && tex_ccu_ok_for_sp) ||
+-         (!disable_cs_tex_uche &&
++         (!disable_cs_tex_uche && !is_a750() &&
+           ((((resource_hints & 1u) != 0u) && ((resource_hints & 8u) == 0u) && tex_ccu_ok_for_sp) ||
 -           (!is_a750() && heap_ok_for_sp && ((resource_hints & 8u) != 0u)))));
-+         (!sDisableCsTexUche && !is_a750() &&
-+          ((((resource_hints & 1u) != 0u) && ((resource_hints & 8u) == 0u) && tex_ccu_ok_for_sp) ||
 +           (heap_ok_for_sp && ((resource_hints & 8u) != 0u)))));
      if (cs_to_cs_buf) {
          if (log_fast_sync_enabled()) {
              record_fs_hist(src_stages, dst_stages, resource_hints, dirty_domains_, false, false, true);
 --- a/rust/metal-plan/src/resource.rs
 +++ b/rust/metal-plan/src/resource.rs
-@@ -1161,7 +1161,7 @@
+@@ -1161,6 +1161,6 @@ impl ResourceRegistry {
          }
          let va = entry.descriptor.gpu_addr.va;
          let phys_size = entry.descriptor.gpu_addr.size_bytes;
@@ -96,4 +105,3 @@ Two regressions entered in NativeMetal f99ddcd (24d1597 -> 7b8620c) on Adreno A7
 +        self.set_needs_ubwc_flag_init(token.id, layout == ImageLayout::Ubwc4);
          Ok((va, phys_size))
      }
- 

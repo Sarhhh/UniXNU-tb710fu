@@ -1,0 +1,64 @@
+Subject: [PATCH] dpu: track the mapped span including the speculative read guard
+Origin-Commit: UniXNU/ShengUfs@6f269e023aba97b9bb88d6904493bf62ea561a5b
+Upstream-Ref: limingerf/UniXNU-tb710fu@a272e9e2f18689f604a045c709126630126e45b0
+
+For the 16-slot layout only. Preserve HUPCF and the 64-entry guard.
+Track the entire published span so a shrink or unmap also retires the
+obsolete guard. Retain the bank-wide flush for both maps and retries.
+
+diff --git a/NativeUfs.cpp b/NativeUfs.cpp
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -314,4 +314,5 @@
+ constexpr uint32_t kDpuWindow = 0x10000000U, kDpuSlots = 16, kDpuSlotBytes = 32U << 20, kDpuSlotTables = kDpuSlotBytes >> 21;
+ static uint64_t *gDpuTables;
++static uint32_t gDpuSlotPages[kDpuSlots];
+ static uintptr_t gDpuCb;
+ static IOLock *gDpuLock;
+@@ -394,4 +395,5 @@
+     undo (0xdead0005U); return;
+   }
++  bzero (gDpuSlotPages, sizeof (gDpuSlotPages));
+   gDpuTables = l1; gDpuCb = cb;
+   native_ufs_dpu_state = 0x80000000U | bank;
+@@ -1726,19 +1728,33 @@
+ extern "C" uint32_t native_ufs_dpu_map (unsigned slot, const uint64_t *pages, unsigned count)
+ {
+-  if (!gDpuTables || slot >= kDpuSlots || count > kDpuSlotBytes / 4096 || (count && !pages)) return 0;
++  if (!gDpuTables || !gDpuLock || !gDpuCb || slot >= kDpuSlots || count > kDpuSlotBytes / 4096) return 0;
++  if (count && !pages) return 0;
+   uint64_t *l3 = gDpuTables + 1024 + static_cast<size_t> (slot) * kDpuSlotTables * 512;
+   const uint64_t attrs = (1ULL << 10) | (1ULL << 6);
+   for (unsigned i = 0; i < count; ++i) {
+-    if (pages[i] & 0xfff) return 0;
++    if (!pages[i] || (pages[i] & 0xfffULL)) return 0;
+   }
+   const uint64_t guardPte = count ? (pages[count - 1] | attrs | 3) : 0;
+   const unsigned guardEnd = count ? (count + 64U < kDpuSlotTables * 512 ? count + 64U : kDpuSlotTables * 512) : 0;
+-  for (unsigned i = 0; i < kDpuSlotTables * 512; ++i) {
+-    l3[i] = i < count ? (pages[i] | attrs | 3) : (i < guardEnd ? guardPte : 0);
+-  }
+-  dpuClean (l3, kDpuSlotTables * 4096);
+   IOLockLock (gDpuLock);
++  const uint32_t prevPages = gDpuSlotPages[slot];
++  const uint32_t touchPages = guardEnd > prevPages ? guardEnd : prevPages;
++  for (unsigned i = 0; i < count; ++i) {
++    l3[i] = pages[i] | attrs | 3ULL;
++  }
++  for (unsigned i = count; i < guardEnd; ++i) {
++    l3[i] = guardPte;
++  }
++  for (unsigned i = guardEnd; i < prevPages; ++i) {
++    l3[i] = 0;
++  }
++  if (touchPages) {
++    dpuClean (l3, static_cast<size_t> (touchPages) * sizeof (uint64_t));
++  }
++  const uint32_t iova = kDpuWindow + slot * kDpuSlotBytes;
+   const bool synced = dpuTlbFlush (gDpuCb);
++  // A later retry must retire the guard even when this TLB flush failed.
++  gDpuSlotPages[slot] = guardEnd;
+   IOLockUnlock (gDpuLock);
+-  return synced ? kDpuWindow + slot * kDpuSlotBytes : 0;
++  return synced ? iova : 0;
+ }

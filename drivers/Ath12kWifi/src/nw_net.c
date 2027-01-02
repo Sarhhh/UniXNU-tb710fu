@@ -17,18 +17,24 @@ bool qdisc_all_tx_empty(const struct net_device *dev) { return __atomic_load_n(&
 /* ---- packet buffers: reference-counted DMA storage and private skb metadata ---- */
 static struct nw_buffer_stats buffer_stats;
 #define BUFFER_ADD(field, n) __atomic_fetch_add(&buffer_stats.field, (u64)(n), __ATOMIC_RELAXED)
-/* A DMA allocation holds packet bytes only (its metadata is a heap object), so
- * the classes are whole powers of two: a 2048-byte receive buffer with its
- * headroom takes one 4096-byte page of the window. */
-static const unsigned pool_capacity[] = { 256, 512, 1024, 2048, 4096, 8192 };
+/* The 2048 + 128 + 32 byte RX request fits a 64-byte aligned 2560-byte
+ * allocation. Metadata lives in the heap, outside the DMA arena. */
+static const unsigned pool_capacity[] = { 256, 512, 1024, 2048, 2560, 4096, 8192 };
 static struct page *pool[ARRAY_SIZE(pool_capacity)];
 static spinlock_t pool_lock;
 static size_t pool_limit;
+/* The address and extent stay fixed until dma_free. Leave cached pages
+ * indexed but invisible to lookups while their reference count is zero. */
+static struct rb_root pages = RB_ROOT;
+static int pages_lock;
+static void page_tree_lock(void) { while (__atomic_exchange_n(&pages_lock, 1, __ATOMIC_ACQUIRE)) cpu_relax(); }
+static void page_tree_unlock(void) { __atomic_store_n(&pages_lock, 0, __ATOMIC_RELEASE); }
 static int pool_bin(size_t length) {
   for (unsigned i = 0; i < ARRAY_SIZE(pool_capacity); i++) if (length == pool_capacity[i]) return i;
   return -1;
 }
 static void page_free_allocation(struct page *page) {
+  page_tree_lock(); rb_erase(&page->node, &pages); page_tree_unlock();
   lx_plat->dma_free(page->allocation_size, page->address, page->bus);
   BUFFER_ADD(dma_frees, 1); BUFFER_ADD(live_dma, -1);
   lx_free(container_of(page, struct skb_shared_info, owner));
@@ -61,10 +67,6 @@ static bool page_cache(struct page *page) {
   }
   spin_unlock(&pool_lock); return cached;
 }
-static struct rb_root pages = RB_ROOT;
-static int pages_lock;
-static void page_tree_lock(void) { while (__atomic_exchange_n(&pages_lock, 1, __ATOMIC_ACQUIRE)) cpu_relax(); }
-static void page_tree_unlock(void) { __atomic_store_n(&pages_lock, 0, __ATOMIC_RELEASE); }
 static void page_register(struct page *page) {
   page_tree_lock();
   struct rb_node **slot = &pages.rb_node, *parent = NULL;
@@ -83,14 +85,13 @@ struct page *virt_to_head_page(const void *address) {
     struct page *page = rb_entry(node, struct page, node); uintptr_t start = (uintptr_t)page->address;
     if (value < start) node = node->rb_left;
     else if (value - start >= page->allocation_size) node = node->rb_right;
-    else { result = page; break; }
+    else { result = __atomic_load_n(&page->references, __ATOMIC_ACQUIRE) ? page : NULL; break; }
   }
   page_tree_unlock(); return result;
 }
 void get_page(struct page *page) { BUG_ON(!page); __atomic_fetch_add(&page->references, 1u, __ATOMIC_RELAXED); }
 void put_page(struct page *page) {
   if (!page || __atomic_fetch_sub(&page->references, 1u, __ATOMIC_ACQ_REL) != 1) return;
-  page_tree_lock(); rb_erase(&page->node, &pages); page_tree_unlock();
   if (!page_cache(page)) page_free_allocation(page);
 }
 void nw_wifi_buffer_stats_get(struct nw_buffer_stats *out) {
@@ -116,7 +117,7 @@ static struct skb_shared_info *buffer_alloc(unsigned int size, u8 **head, u8 **e
       size = pool_capacity[i];
       struct page *page = pool[i];
       if (page) {
-        pool[i] = page->pool_next; b = page->address; bus = page->bus;
+        pool[i] = page->pool_next; b = page->address;
         sh = container_of(page, struct skb_shared_info, owner);
         BUFFER_ADD(pool_cached_bytes, -page->allocation_size); BUFFER_ADD(pool_cached_blocks, -1);
         BUFFER_ADD(pool_hits, 1);
@@ -137,15 +138,19 @@ static struct skb_shared_info *buffer_alloc(unsigned int size, u8 **head, u8 **e
     }
     if (!b) { lx_free(sh); BUFFER_ADD(allocation_failures, 1); return 0; }
   }
-  memset(sh, 0, offsetof(struct skb_shared_info, frags)); sh->dataref = 1;
-  sh->owner.address = b; sh->owner.length = size; sh->owner.allocation_size = size;
-  sh->owner.bus = bus; sh->owner.references = 1; page_register(&sh->owner);
+  memset(sh, 0, offsetof(struct skb_shared_info, owner)); sh->dataref = 1;
   if (!reused) {
+    memset(&sh->owner, 0, sizeof(sh->owner));
+    sh->owner.address = b; sh->owner.length = size; sh->owner.allocation_size = size;
+    sh->owner.bus = bus; sh->owner.references = 1; page_register(&sh->owner);
     BUFFER_ADD(dma_allocations, 1);
     u64 live = BUFFER_ADD(live_dma, 1) + 1;
     u64 peak = __atomic_load_n(&buffer_stats.peak_dma, __ATOMIC_RELAXED);
     while (live > peak && !__atomic_compare_exchange_n(&buffer_stats.peak_dma, &peak, live, 1,
                                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) { }
+  } else {
+    sh->owner.pool_next = NULL;
+    __atomic_store_n(&sh->owner.references, 1u, __ATOMIC_RELEASE);
   }
   *head = b; *end = b + size; return sh;
 }

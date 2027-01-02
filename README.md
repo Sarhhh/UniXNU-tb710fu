@@ -3,6 +3,8 @@
 Clean-room [UniXNU](https://github.com/UniXNU/UniXNU) port bringing native **macOS 27.3 (`26C5035r`, arm64e)** to the **Lenovo Xiaoxin Pad Pro GT (`TB710FU`, Qualcomm Snapdragon 8 Gen 3 / `SM8650Q-AB` 6-core)** — booting from internal UFS APFS into a **60/120/144 Hz zero-copy 4-pipe DPU + Adreno 750 NativeMetal** desktop with **5 Gbps USB 3.0 OTG**, **Iris33 hardware H.264/HEVC decode & encode**, **four-speaker AudioReach playback & dual-mic capture**, **Lenovo 3-pin Pogo keyboard & touchpad**, **STK6B9X auto-brightness & gravity auto-rotate**, **front & rear Virtual UVC camera**, **native Wi-Fi 7 & Bluetooth**, **NT36532 touchscreen**, and **ADSP GLINK battery telemetry**.
 
 > **Status**: [`STATUS.md`](STATUS.md) · **Build & Flash Skill (中文)**: [`docs/skills/tb710fu-build-flash/SKILL.md`](docs/skills/tb710fu-build-flash/SKILL.md) · **Sponsor**: [赞赏码](assets/sponsor/reward-qrcode.png) · [说明](docs/SPONSOR.md)
+>
+> **[OPD 14 使用指南（中文）](docs/OPD_GUIDE.md)** · [每次升级后的手写笔授权](docs/OPD_GUIDE.md#upgrade) · [右上角快捷按钮](docs/OPD_GUIDE.md#panel) · [睡眠与锁屏](docs/OPD_GUIDE.md#sleep) · [自然熄屏与 5 秒快回](docs/OPD_GUIDE.md#idle)
 
 ## Hardware Target
 
@@ -57,6 +59,8 @@ Clean-room [UniXNU](https://github.com/UniXNU/UniXNU) port bringing native **mac
   ```
 
 ## Key Technical Notes
+
+- [USB-C DisplayPort and DP-to-HDMI docks](docs/EXTERNAL_DISPLAY.md): supported paths, link diagnostics, mode selection, and fallback.
 
 - **4 KiB XNU vs. 16 KiB APFS `decmpfs`**: Never inject single-page `text-fixup` patches into compressed dyld shared cache pages on 4 KiB XNU (triggers `apfs_pagein` `error 94` `EAUTH`).
 - **USB 3.0 OTG & CDC**: `Tb710fuOtg` defaults to `kern.tb710fu_otg_usb3=8` (5 Gbps); pass `tb710fu-otg-usb3=0` for USB 2.0 fallback.

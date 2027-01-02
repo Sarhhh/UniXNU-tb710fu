@@ -1,0 +1,183 @@
+Subject: [PATCH] tb710fu: enable ARM64 Wine shared region base, 4K mixed page exec, and ad-hoc custom_x18 ABI
+
+Enable the three kernel prerequisites required for standard ARM64 Wine on
+TB710FU macOS 27.3 (16 KiB host pages):
+
+1. osfmk/mach/shared_region.h: Move SHARED_REGION_BASE_ARM64 from 0x180000000
+   (6 GiB) to 0x240000000 (9 GiB) on KERNEL && XNU_TARGET_OS_OSX builds.
+   This keeps [0x0, 0x200000000) free for Wine's 8 GiB __PAGEZERO plus
+   [0x200000000, 0x240000000) for Wine's executable and ASLR slide, stays
+   1 GiB-aligned (exact 4 KiB L1 and 16 KiB L2 boundary), and keeps the
+   maximum uint32_t si_slide at (0x240000000 - 0x180000000) + 0x20000000
+   = 0xE0000000 (< UINT32_MAX).
+2. pexpert/pexpert/arm64/BCM2837.h + osfmk/arm/pmap/pmap.c: Define
+   __ARM_MIXED_PAGE_SIZE__=1 under XNU_ARM64_16K_PAGES=1 and initialize
+   bcm2837_16k_kernel_pt_attr.pta_tcr_value = TCR_EL1_16KB so
+   _POSIX_SPAWN_FORCE_4K_PAGES / PMAP_CREATE_FORCE_4K_PAGES and per-pmap
+   TCR_EL1 TG0 switching work on the 16 KiB BCM2837 kernel.
+3. iokit/bsddev/IOKitBSDInit.cpp: In IOTaskHasEntitlement(), fall back to
+   checking the embedded XML entitlements blob for ad-hoc signed binaries
+   when AMFI does not populate csb_os_entitlements for the three custom_x18
+   ABI entitlements (com.apple.security.custom-x18-abi-toggle,
+   com.apple.private.custom-x18-abi, com.apple.private.uexc).
+
+--- a/osfmk/mach/shared_region.h
++++ b/osfmk/mach/shared_region.h
+@@ -87,13 +87,19 @@
+ #ifdef XNU_KERNEL_PRIVATE
+ /* ARM64_TODO: move to higher memory */
+ #endif
+-#define SHARED_REGION_BASE_ARM64                0x180000000ULL
+ #if defined(KERNEL) && defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++/* Move the macOS ARM64 shared region above 0x200000000 (8 GiB) so standard
++ * ARM64 Wine's low 8 GiB __PAGEZERO plus executable + ASLR slide do not
++ * collide with the dyld shared cache.  0x240000000 (9 GiB) is 1 GiB-aligned
++ * (exact 4 KiB L1 and 16 KiB L2 boundary) and keeps max uint32_t si_slide
++ * at (0x240000000 - 0x180000000) + 0x20000000 = 0xE0000000 (< UINT32_MAX). */
++#define SHARED_REGION_BASE_ARM64                0x240000000ULL
+ /* The macOS 27 shared cache (26C5035r: 0x1cc168000 bytes, max slide 0x20000000) does not fit 6 GiB.
+  * Apple's macOS value (0xE40000000) needs the 47-bit user address space; this layout ends at 63 GiB, and
+  * the user address space limit (ARM64_MIN_MAX_ADDRESS) follows the end of the region. */
+ #define SHARED_REGION_SIZE_ARM64                0x200000000ULL
+ #else
++#define SHARED_REGION_BASE_ARM64                0x180000000ULL
+ #define SHARED_REGION_SIZE_ARM64                0x180000000ULL
+ #endif
+ #define SHARED_REGION_NESTING_BASE_ARM64        SHARED_REGION_BASE_ARM64
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -58,6 +58,7 @@
+ /* Optional native 16 KiB CPU granule with independent 47-bit user / 39-bit kernel L1. */
+ #undef __ARM64_PMAP_SUBPAGE_L1__
+ #define __ARM_16K_PG__                 1
++#define __ARM_MIXED_PAGE_SIZE__        1
+ #define HAS_ARM_INDEPENDENT_TNSZ       1
+ #define __ARM64_PMAP_KERN_SUBPAGE_L1__ 1
+ #define ARM_PARAMETERIZED_PMAP         1
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -373,6 +373,9 @@
+ 	.ap_rwna = ARM_PTE_AP(AP_RWNA),
+ 	.ap_xn = ARM_PTE_PNX | ARM_PTE_NX,
+ 	.ap_x = ARM_PTE_PNX,
++#if __ARM_MIXED_PAGE_SIZE__
++	.pta_tcr_value = TCR_EL1_16KB,
++#endif /* __ARM_MIXED_PAGE_SIZE__ */
+ 	.pta_page_size = 16384,
+ 	.pta_pagezero_size = 16384,
+ 	.pta_page_shift = 14,
+@@ -4908,9 +4911,14 @@
+ #if __ARM_MIXED_PAGE_SIZE__
+ 	if (__improbable(do_commpage_flush)) {
++#if __ARM_RANGE_TLBI__
+ 		const uint64_t commpage_shift = cpu_data_ptr->commpage_page_shift;
+ 		const uint64_t rtlbi_param = generate_rtlbi_param((ppnum_t)_COMM_PAGE64_NESTING_SIZE >> commpage_shift,
+ 		    0, _COMM_PAGE64_NESTING_START, commpage_shift);
+ 		flush_core_tlb_allrange_async(rtlbi_param);
++#else
++		do_asid_flush = false;
++		flush_core_tlb_async();
++#endif /* __ARM_RANGE_TLBI__ */
+ 	}
+ #endif
+ 	if (__improbable(do_asid_flush)) {
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -1604,5 +1604,44 @@
+  * or `IOTaskHasEntitlementAsBooleanOrObject` (caveat emptor).
+  */
++static bool
++tb710fu_is_custom_x18_entitlement(const char *entitlement)
++{
++	return strcmp(entitlement, "com.apple.security.custom-x18-abi-toggle") == 0 ||
++	       strcmp(entitlement, "com.apple.private.custom-x18-abi") == 0 ||
++	       strcmp(entitlement, "com.apple.private.uexc") == 0;
++}
++
++static bool
++tb710fu_xml_entitlement_true(const char *xml, size_t xml_len, const char *key)
++{
++	if (xml == NULL || xml_len < 16 || key == NULL) {
++		return false;
++	}
++	size_t klen = strlen(key);
++	const char *end = xml + xml_len;
++	for (const char *p = xml; p + klen + 12 < end; p++) {
++		if (p[0] != '<' || p[1] != 'k' || p[2] != 'e' || p[3] != 'y' || p[4] != '>') {
++			continue;
++		}
++		const char *ks = p + 5;
++		if ((size_t)(end - ks) < klen + 6) {
++			break;
++		}
++		if (memcmp(ks, key, klen) != 0 || memcmp(ks + klen, "</key>", 6) != 0) {
++			continue;
++		}
++		const char *v = ks + klen + 6;
++		while (v < end && (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n')) {
++			v++;
++		}
++		if ((size_t)(end - v) >= 7 && memcmp(v, "<true/>", 7) == 0) {
++			return true;
++		}
++		return false;
++	}
++	return false;
++}
++
+ extern "C" boolean_t
+ IOTaskHasEntitlement(task_t task, const char *entitlement)
+ {
+@@ -1680,10 +1719,24 @@
+ 	kern_return_t ret = amfi->OSEntitlements.queryEntitlementBooleanWithProc(
+ 		proc,
+ 		entitlement);
+ 
+ 	if (ret == KERN_SUCCESS) {
+ 		return true;
+ 	}
+ 
++	if (tb710fu_is_custom_x18_entitlement(entitlement)) {
++		struct cs_blob *blob = csproc_get_blob(proc);
++		if (blob != NULL) {
++			void *start = NULL;
++			size_t length = 0;
++			if (csblob_get_entitlements(blob, &start, &length) == 0 &&
++			    start != NULL && length > sizeof(CS_GenericBlob) &&
++			    tb710fu_xml_entitlement_true((const char *)start + sizeof(CS_GenericBlob),
++			        length - sizeof(CS_GenericBlob), entitlement)) {
++				return true;
++			}
++		}
++	}
++
+ 	return false;
+ }
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -2288,6 +2288,25 @@
+ 		slide_amount = 0;
+ 	}
+ #endif /* DEVELOPMENT || DEBUG */
++#if defined(__arm64__) && defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++	/*
++	 * Stock macOS dyld passes unslid addresses anchored at 0x180000000.
++	 * When SHARED_REGION_BASE_ARM64 is raised (e.g. 0x240000000 for ARM64
++	 * Wine's 8 GiB __PAGEZERO), fold the base delta into slide_amount so
++	 * mappings, slide_start, and v5 pointer fixups all land cleanly inside
++	 * [SHARED_REGION_BASE_ARM64, +SHARED_REGION_SIZE_ARM64).
++	 */
++	if (mappings_count > 0 &&
++	    mappings[0].sms_address >= 0x180000000ULL &&
++	    mappings[0].sms_address < SHARED_REGION_BASE_ARM64) {
++		const uint64_t base_delta = SHARED_REGION_BASE_ARM64 - 0x180000000ULL;
++		if (base_delta <= UINT32_MAX &&
++		    os_add_overflow(slide_amount, (uint32_t)base_delta, &slide_amount)) {
++			kr = KERN_INVALID_ARGUMENT;
++			goto done;
++		}
++	}
++#endif
+ 
+ 	/*
+ 	 * Fix up the mappings to reflect the desired slide.

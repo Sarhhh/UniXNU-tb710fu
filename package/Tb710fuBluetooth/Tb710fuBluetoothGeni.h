@@ -204,6 +204,15 @@ int tb_bt_geni_set_flow(TbBtGeni *geni, bool enabled);
 bool tb_bt_geni_cts(TbBtGeni *geni);
 /* One whole H4 packet of len bytes; returns bytes queued (len) or a TB_BT_GENI_* code. */
 int tb_bt_geni_write(TbBtGeni *geni, const uint8_t *bytes, uint32_t len);
+/* The serial H4 bridge has one worker for both directions. While that worker
+ * waits for TX, keep RX flowing without invoking the parser (an IBS wake can
+ * itself require a write). One 2048-byte TX chunk plus room for RX bursts.
+ * The caller owns this storage and must consume it even on TX failure. */
+typedef struct {
+    uint32_t len;
+    uint8_t bytes[4096];
+} TbBtGeniRx;
+int tb_bt_geni_write_duplex(TbBtGeni *geni, const uint8_t *bytes, uint32_t len, TbBtGeniRx *rx);
 /* Writes while temporarily masking CTS without altering RFR (for QCA IBS wake/ack bytes when the
  * controller is asleep and deasserting its RTS/host-CTS). */
 int tb_bt_geni_write_ignore_cts(TbBtGeni *geni, const uint8_t *bytes, uint32_t len);

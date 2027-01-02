@@ -375,7 +375,8 @@ static NSDictionary *parseIdleStats(NSString *s) {
     return numeric(s,
                    @"v csw idle_filtered quantum_up initiated_rises lit_quiet_waits short_frame_tails "
                    @"cpu_dark_long cpu_dark_short sparse_samples display_rises gpu_dark burst_waits "
-                   @"quiet_waits wifi_dark ssc_dark_long ssc_dark_retry cdc_dark_waits");
+                   @"quiet_waits wifi_dark ssc_dark_long ssc_dark_retry cdc_dark_waits "
+                   @"fast_up0 fast_up1 fast_up2 fast_up3 ssc_dark");
 }
 
 static NSDictionary *idleStats(void) {
@@ -530,6 +531,12 @@ static void selfTest(void) {
            [idle[@"ssc_dark_retry"] isEqual:@10] && !idle[@"extra"] && !parseIdleStats(nil));
     puts("PASS unplugged counters: version plus 16 independent fields");
     assert([parseIdleStats(@"v=1 cdc_dark_waits=4294967295")[@"cdc_dark_waits"] isEqual:@4294967295ull]);
+    NSDictionary *current = parseIdleStats(@"v=2 csw=4294967300 fast_up0=9 fast_up1=0 fast_up2=3 fast_up3=4 "
+        "cpu_dark_long=5 cpu_dark_short=6 gpu_dark=7 burst_waits=8 quiet_waits=9 wifi_dark=10 "
+        "ssc_dark=11 cdc_dark_waits=-1 unknown=42");
+    assert(current.count == 14 && [current[@"v"] isEqual:@2] && [current[@"fast_up2"] isEqual:@3] &&
+           [current[@"ssc_dark"] isEqual:@11] && [current[@"cdc_dark_waits"] isEqual:@(-1)] &&
+           !current[@"ssc_dark_long"] && !current[@"unknown"]);
     puts("PASS power readings, notification stages, panel, pen and camera counters");
 }
 

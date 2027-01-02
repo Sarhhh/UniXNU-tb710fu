@@ -79,6 +79,50 @@ Globe press and release separately on the screen keyboard. These hardware
 checks remain open. See [rear torch checks](TB710FU_CAMERA.md) for the
 light controlled through the same input driver.
 
+## NT36532 wake recovery
+
+The no-flash image comes from the RAM addon entry
+`EFI/UniXNU/firmware/Touch/novatek_nt36532_fw.bin`. The input driver checks
+the header, DLM CRC and download partition bounds before retaining it. GOP
+skips display-off and scanout suspension if the linked input driver cannot
+reload the controller. This preserves a controller trained by the bootloader.
+
+The blocking sleep callback parks the worker and drains SPI before DCS off.
+GOP counts a stop only when at least one active timing engine stopped and
+its frame counter stopped advancing. After successful panel resume and
+backlight on, the worker waits 35 ms and reloads the staged image once per
+unhandled stop, including a cancelled sleep that did stop scanout. Several
+dark wakes can share one reload. Ordinary blanking and idle reports do not
+request a download. A valid firmware version or pen ACK can coexist with
+an unresponsive digitizer.
+
+Before reading points again, require reset state `0xA1..0xAF` and a valid
+version on the same event page. Check both pages up to 51 times at 10 ms
+intervals. A failed reload suppresses pen commands and point reports. After
+two seconds, allow a late start if BOOT_RDY was sent, otherwise retry once.
+After a second failure only read-only readiness checks are allowed for a
+released controller until a new display resume. With no image an explicit
+fault can still request a soft restart. Reapply pen support after recovery.
+Ten consecutive handshake or watchdog prefixes, or twenty uninterrupted
+faults of alternating kinds, still trigger recovery with a two-second cooldown.
+
+Compare `kern.tb710fu_sleep_scanout`, `kern.tb710fu_standby_status` and
+`kern.tb710fu_touch_status` before sleep and after the first real swipe.
+
+| Touch status | Meaning |
+| --- | --- |
+| `fw_addon`, `fw_stops` | Image staged, last handled GOP stop count |
+| `fw_info`, `fw_prefix` | Before wake repair, version page (0 neither, 1 current, 2 alternate), six-byte prefix class (0 unread, 1 other, 2 zero, 3 FF, 4 handshake, 5 watchdog) |
+| `fw_loads`, `fw_ok` | Recovery transactions including soft restarts, verified controller starts |
+| `fw_cause` | 0 none, 1 scanout, 2 missing metadata, 3 handshake, 4 watchdog, 5 retry |
+| `fw_rc`, `fw_reset`, `fw_page` | Last result, reset byte and event page in decimal |
+| `fw_stage`, `fw_attempt`, `fw_ms` | Last download stage (0 completed or soft restart), internal attempt and transaction duration excluding the 35 ms settle and delayed retry |
+| `raw_contacts`, `contacts`, `delivered` | Frames with fingers before and after palm rejection, successful active touch HID submissions |
+
+Check actual interaction in a window separately. The counters cannot verify
+that the application received a gesture. The bring-up notes below describe
+the historical driver before firmware download and power management.
+
 ## Original bring-up notes
 
 The following notes describe the initial NT36532 and physical-key port.
