@@ -1,0 +1,117 @@
+--- a/security/mac_vfs.c
++++ b/security/mac_vfs.c
+@@ -127,6 +127,25 @@
+ 	       tb710fu_xml_ent_true(xml, xml_len, "com.apple.developer.cross-architecture-support-unmanaged") ||
+ 	       tb710fu_xml_ent_true(xml, xml_len, "com.apple.private.4k-pages");
+ }
++
++static bool
++tb710fu_allow_disable_lv_blob(struct cs_blob *cs_blob, unsigned int cs_flags, unsigned int platform)
++{
++	uint32_t skip = 0;
++	if (!PE_parse_boot_argn("no-lc", &skip, sizeof(skip)) || skip == 0 ||
++	    cs_blob == NULL || platform != 0 || (cs_flags & CS_PLATFORM_BINARY) != 0) {
++		return false;
++	}
++	void *start = NULL;
++	size_t length = 0;
++	if (csblob_get_entitlements(cs_blob, &start, &length) != 0 ||
++	    start == NULL || length <= sizeof(CS_GenericBlob)) {
++		return false;
++	}
++	const char *xml = (const char *)start + sizeof(CS_GenericBlob);
++	size_t xml_len = length - sizeof(CS_GenericBlob);
++	return tb710fu_xml_ent_true(xml, xml_len, "com.apple.security.cs.disable-library-validation");
++}
+ #include <sys/proc.h>
+ #include <sys/kauth.h>
+ 
+@@ -918,6 +937,14 @@
+ 			mac_policy_list_unbusy();
+ 		}
+ 	}
++	if (error == 0 && csflags != NULL &&
++	    (*csflags & (CS_REQUIRE_LV | CS_FORCED_LV)) != 0 &&
++	    (*csflags & CS_PLATFORM_BINARY) == 0 && vp != NULL) {
++		struct cs_blob *cs_blob = csvnode_get_blob(vp, offset);
++		if (tb710fu_allow_disable_lv_blob(cs_blob, *csflags, 0)) {
++			*csflags &= ~(CS_REQUIRE_LV | CS_FORCED_LV);
++		}
++	}
+ 	*labelupdateerror = error;
+ 	VFS_KERNEL_DEBUG_END1(27, vp);
+ }
+@@ -1401,12 +1428,20 @@
+ 	if (error != 0 && tb710fu_allow_adhoc_cross_arch_sig(cs_blob)) {
+ 		if (cs_flags != NULL) {
+ 			*cs_flags = (*cs_flags | CS_VALID | CS_ADHOC) & ~CS_KILL;
++			if (tb710fu_allow_disable_lv_blob(cs_blob, *cs_flags, platform)) {
++				*cs_flags &= ~(CS_REQUIRE_LV | CS_FORCED_LV);
++			}
+ 		}
+ 		if (signer_type != NULL) {
+ 			*signer_type = CS_SIGNER_TYPE_UNKNOWN;
+ 		}
+ 		error = 0;
+ 		goto out;
++	}
++	if (error == 0 && cs_flags != NULL &&
++	    (*cs_flags & (CS_REQUIRE_LV | CS_FORCED_LV)) != 0 &&
++	    tb710fu_allow_disable_lv_blob(cs_blob, *cs_flags, platform)) {
++		*cs_flags &= ~(CS_REQUIRE_LV | CS_FORCED_LV);
+ 	}
+ 
+ 	if (fatal_failure_desc_len) {
+--- a/security/mac_file.c
++++ b/security/mac_file.c
+@@ -136,6 +136,32 @@
+ 	       tb710fu_file_xml_ent_true(xml, xml_len, "com.apple.developer.cross-architecture-support-unmanaged") ||
+ 	       tb710fu_file_xml_ent_true(xml, xml_len, "com.apple.security.cs.disable-executable-page-protection") ||
+ 	       tb710fu_file_xml_ent_true(xml, xml_len, "com.apple.security.cs.allow-unsigned-executable-memory");
++}
++
++static bool
++tb710fu_has_disable_lv_entitlement(struct proc *proc)
++{
++	uint32_t skip = 0;
++	if (!PE_parse_boot_argn("no-lc", &skip, sizeof(skip)) || skip == 0 ||
++	    proc == NULL || csproc_get_platform_binary(proc) != 0) {
++		return false;
++	}
++	struct cs_blob *blob = csproc_get_blob(proc);
++	if (blob == NULL && proc->p_textvp != NULL) {
++		blob = csvnode_get_blob(proc->p_textvp, proc->p_textoff);
++	}
++	if (blob == NULL) {
++		return false;
++	}
++	void *start = NULL;
++	size_t length = 0;
++	if (csblob_get_entitlements(blob, &start, &length) != 0 ||
++	    start == NULL || length <= sizeof(CS_GenericBlob)) {
++		return false;
++	}
++	const char *xml = (const char *)start + sizeof(CS_GenericBlob);
++	size_t xml_len = length - sizeof(CS_GenericBlob);
++	return tb710fu_file_xml_ent_true(xml, xml_len, "com.apple.security.cs.disable-library-validation");
+ }
+ 
+ #include <security/mac_internal.h>
+@@ -255,7 +281,8 @@
+ 	 * Relax library validation for non-platform ad-hoc processes and
+ 	 * SecurityAgentHelper/authorizationhost when no-lc=1 is set.
+ 	 */
+-	if (tb710fu_allow_adhoc_lv(proc)) {
++	if (tb710fu_allow_adhoc_lv(proc) ||
++	    tb710fu_has_disable_lv_entitlement(proc)) {
+ 		return 0;
+ 	}
+ 	int error;
+@@ -287,6 +314,7 @@
+ 	}
+ 	if (error != 0) {
+ 		if (tb710fu_allow_adhoc_lv(current_proc()) ||
++		    tb710fu_has_disable_lv_entitlement(current_proc()) ||
+ 		    ((flags & MAP_PRIVATE) != 0 &&
+ 		     tb710fu_allow_file_mmap_exec(current_proc()))) {
+ 			return 0;

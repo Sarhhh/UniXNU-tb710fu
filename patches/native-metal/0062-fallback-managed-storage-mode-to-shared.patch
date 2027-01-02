@@ -1,0 +1,156 @@
+From: tb710fu <tb710fu@local>
+Subject: [PATCH] nm-v2: fallback MTLStorageModeManaged to MTLStorageModeShared
+
+On TB710FU's unified-memory Adreno 750 architecture, CPU and GPU share coherent
+system memory (`hasUnifiedMemory == YES`). Legacy macOS callers such as WineD3D
+OpenGL-on-Metal (D3D9/10/11) request `MTLStorageModeManaged` (`storage=1`) for
+buffers, textures, and heaps. Normalize `MTLStorageModeManaged` /
+`MTLResourceStorageModeManaged` to `MTLStorageModeShared` /
+`MTLResourceStorageModeShared` across all buffer, texture, IOSurface, and heap
+creation and query paths so callers see coherent unified-memory resources while
+`didModifyRange:` and `synchronizeResource:` remain safe barriers.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1405,6 +1405,35 @@ static inline BOOL nm_v2_cpu_accessible_storage(MTLStorageMode mode) {
+     return mode == MTLStorageModeShared;
+ }
+ 
++static inline MTLStorageMode nm_v2_normalize_storage_mode(MTLStorageMode mode) {
++#if TARGET_OS_OSX || TARGET_OS_MACCATALYST
++    if (mode == MTLStorageModeManaged) return MTLStorageModeShared;
++#endif
++    return mode;
++}
++
++static inline MTLResourceOptions nm_v2_normalize_resource_options(MTLResourceOptions options) {
++#if TARGET_OS_OSX || TARGET_OS_MACCATALYST
++    if ((options & MTLResourceStorageModeMask) == MTLResourceStorageModeManaged) {
++        options = (options & ~MTLResourceStorageModeMask) | MTLResourceStorageModeShared;
++    }
++#endif
++    return options;
++}
++
++static inline MTLTextureDescriptor *nm_v2_normalize_tex_desc(MTLTextureDescriptor *desc) {
++#if TARGET_OS_OSX || TARGET_OS_MACCATALYST
++    if (desc && desc.storageMode == MTLStorageModeManaged) {
++        MTLTextureDescriptor *norm = [desc copy];
++        if (norm) {
++            norm.storageMode = MTLStorageModeShared;
++            return norm;
++        }
++    }
++#endif
++    return desc;
++}
++
+ // Chip-aware Shared-RT UBWC 4.0 policy:
+ // Explicit NATIVE_METAL_DISABLE_SHARED_RT_UBWC ("0" -> allow, non-empty non-"0" -> disable) always wins.
+ // Default OFF on Adreno 740 (0x43050a01 / unknown) so ANGLE/Skia/Steam MTLStorageModeShared render targets
+@@ -16830,6 +16858,7 @@ static inline void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t to
+                         (unsigned long)(desc ? desc.width : 0), (unsigned long)(desc ? desc.height : 0));
+         return nil;
+     }
++    desc = nm_v2_normalize_tex_desc(desc);
+     NmV2ResourceInfo parentRes{};
+     BOOL parentValid = NO;
+     // Serialize child-view pin admission with promotion (lock order: gNmV2WsUbwcPromoteLock -> _purgeLock).
+@@ -20082,11 +20111,15 @@ - (MTLSharedTextureHandle *)newSharedTextureHandle {
+ + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalHeap"; }
+ - (id<MTLDevice>)device { return _device; }
+ - (MTLHeapType)type { return _desc ? _desc.type : MTLHeapTypeAutomatic; }
+-- (MTLStorageMode)storageMode { return _desc.storageMode; }
++- (MTLStorageMode)storageMode { return nm_v2_normalize_storage_mode(_desc.storageMode); }
+ - (MTLCPUCacheMode)cpuCacheMode { return _desc.cpuCacheMode; }
+ - (MTLHazardTrackingMode)hazardTrackingMode { return _desc.hazardTrackingMode; }
+-- (MTLResourceOptions)resourceOptions { return _desc.resourceOptions; }
+-- (MTLResourceOptions)unfilteredResourceOptions { return _desc.resourceOptions; }
++- (MTLResourceOptions)resourceOptions {
++    return nm_v2_normalize_resource_options(_desc.resourceOptions);
++}
++- (MTLResourceOptions)unfilteredResourceOptions {
++    return nm_v2_normalize_resource_options(_desc.resourceOptions);
++}
+ - (NSUInteger)protectionOptions { return 0; }
+ - (NSUInteger)memoryPoolId { return 0; }
+ - (uint64_t)gpuAddress { return _res.gpu_va; }
+@@ -20212,6 +20245,7 @@ - (id<MTLBuffer>)_newHeapBufferWithLength:(NSUInteger)length
+                         hasExplicitOffset:(BOOL)hasExplicit {
+     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+     if (!dev || length == 0 || _res.token_id == 0) return nil;
++    options = nm_v2_normalize_resource_options(options);
+     const uint64_t alignedSize = ((uint64_t)length + 63ULL) & ~63ULL;
+     uint64_t off = 0;
+     if (![self _allocateOffset:&off size:alignedSize align:256ULL
+@@ -20710,6 +20744,7 @@ - (id<MTLTexture>)_newHeapTextureWithDescriptor:(MTLTextureDescriptor *)desc
+     NM_CPUPROF_SCOPE(kNmProfHeapTex);
+     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+     if (!dev || !desc || desc.width == 0 || desc.height == 0 || _res.token_id == 0) return nil;
++    desc = nm_v2_normalize_tex_desc(desc);
+     const NSUInteger reqSampleCount = desc.sampleCount ? desc.sampleCount : 1;
+     if (reqSampleCount != 1 && reqSampleCount != 2 && reqSampleCount != 4) return nil;
+     const uint32_t chipId = nm_v2_device_chip_id(_device, _backendBox);
+@@ -44881,6 +44916,7 @@ - (id<MTLBuffer>)_newOwnedBufferWithLength:(NSUInteger)length
+     NM_CPUPROF_SCOPE(kNmProfNewBuf);
+     NMV2DeviceState *st = nm_v2_state(self);
+     if (!st || !st->_dev || length == 0) return nil;
++    options = nm_v2_normalize_resource_options(options);
+ 
+     // nm03 P0-3: Sub-allocate owned small buffers (<= 64 KiB) from 256 KiB slabs (256B aligned)
+     // to eliminate BO_ALLOC kernel churn, 16 KiB page bloat, and IOConnectMapMemory64 explosion.
+@@ -45096,6 +45132,7 @@ - (id<MTLBuffer>)newBufferWithBytesNoCopy:(void *)pointer
+     if (pinBytes < (uint64_t)length || pinBytes == 0ULL || pinBytes > UINT64_MAX - pageBase) {
+         return nil;
+     }
++    options = nm_v2_normalize_resource_options(options);
+     const BOOL wantRo = ((options & (1UL << 24)) != 0);
+ #if TARGET_OS_OSX
+     const BOOL isManaged = ((options & MTLResourceStorageModeMask) == MTLResourceStorageModeManaged);
+@@ -45372,6 +45409,7 @@ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc {
+         nm_v2_log_nil_tex("newTextureWithDescriptor:", "invalid_dev_or_desc", desc, 0, 0);
+         return nil;
+     }
++    desc = nm_v2_normalize_tex_desc(desc);
+     const NSUInteger reqSampleCount = desc.sampleCount ? desc.sampleCount : 1;
+     if (reqSampleCount != 1 && reqSampleCount != 2 && reqSampleCount != 4) {
+         nm_v2_log_nil_tex("newTextureWithDescriptor:", "unsupported_sample_count", desc, 0, 0);
+@@ -46139,6 +46177,7 @@ - (id<MTLTexture>)newLinearTextureWithDescriptor:(MTLTextureDescriptor *)desc
+                                    bytesPerImage:(NSUInteger)bytesPerImage {
+     NMV2DeviceState *st = nm_v2_state(self);
+     if (!st || !st->_dev || !desc || desc.width == 0 || desc.height == 0) return nil;
++    desc = nm_v2_normalize_tex_desc(desc);
+     // Phase 3 Layer 5: allow 1x/2x/4x MSAA; Contract 7 rejects unsupported sample counts (e.g. 3/8).
+     const NSUInteger reqSampleCount = desc.sampleCount ? desc.sampleCount : 1;
+     if (reqSampleCount != 1 && reqSampleCount != 2 && reqSampleCount != 4) return nil;
+@@ -46396,6 +46435,7 @@ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc
+         nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "invalid_args", desc, 0, 0);
+         return nil;
+     }
++    desc = nm_v2_normalize_tex_desc(desc);
+     if (desc.sampleCount > 1) {
+         nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "msaa_iosurface_unsupported", desc, 0, 0);
+         return nil;
+@@ -48225,6 +48265,7 @@ - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *
+     if (!desc || desc.width == 0 || desc.height == 0) {
+         return MTLSizeAndAlign{ 0, 256u };
+     }
++    desc = nm_v2_normalize_tex_desc(desc);
+     const NSUInteger reqSampleCount = desc.sampleCount ? desc.sampleCount : 1;
+     if (reqSampleCount != 1 && reqSampleCount != 2 && reqSampleCount != 4) {
+         return MTLSizeAndAlign{ 0, 4096u };
+@@ -48391,7 +48432,13 @@ - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)descriptor {
+     heap->_device = (id<MTLDevice>)self;
+     heap->_backendBox = st->_backendBox;
+     heap->_res = info;
+-    heap->_desc = [descriptor copy];
++    MTLHeapDescriptor *normHeapDesc = [descriptor copy];
++#if TARGET_OS_OSX || TARGET_OS_MACCATALYST
++    if (normHeapDesc && normHeapDesc.storageMode == MTLStorageModeManaged) {
++        normHeapDesc.storageMode = MTLStorageModeShared;
++    }
++#endif
++    heap->_desc = normHeapDesc;
+     heap->_freeRanges.push_back({0ULL, info.size_bytes});
+     heap->_usedBytes = 0ULL;
+     return heap;

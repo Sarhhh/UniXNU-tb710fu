@@ -1,0 +1,33 @@
+--- a/osfmk/arm64/x86_64_compat.c
++++ b/osfmk/arm64/x86_64_compat.c
+@@ -49,3 +49,10 @@
+ 	       check_ent("com.apple.developer.cross-architecture-support-unmanaged");
+ }
+ 
++
++kern_return_t
++thread_set_x86_64_compat_trap(
++	struct thread_set_x86_64_compat_trap_args *args __unused)
++{
++	return KERN_NOT_SUPPORTED;
++}
+--- a/osfmk/kern/syscall_sw.c
++++ b/osfmk/kern/syscall_sw.c
+@@ -220,7 +220,7 @@
+ /* 105 */ MACH_TRAP(kern_invalid, 0, 0, NULL),
+ /* 106 */ MACH_TRAP(kern_invalid, 0, 0, NULL),
+ /* 107 */ MACH_TRAP(kern_invalid, 0, 0, NULL),
+-/* 108 */ MACH_TRAP(kern_invalid, 0, 0, NULL),
++/* 108 */ MACH_TRAP(thread_set_x86_64_compat_trap, 1, 1, munge_w),
+ /* traps 109-127 unused */
+ /* 109 */ MACH_TRAP(kern_invalid, 0, 0, NULL),
+ /* 110 */ MACH_TRAP(kern_invalid, 0, 0, NULL),
+@@ -363,7 +363,7 @@
+ /* 105 */ "kern_invalid",
+ /* 106 */ "kern_invalid",
+ /* 107 */ "kern_invalid",
+-/* 108 */ "kern_invalid",
++/* 108 */ "thread_set_x86_64_compat_trap",
+ /* traps 109-127 unused */
+ /* 109 */ "kern_invalid",
+ /* 110 */ "kern_invalid",
