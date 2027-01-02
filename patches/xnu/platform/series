@@ -46,3 +46,4 @@
 0055-tb710fu-pen-sleep-display-tickle.patch
 0056-tb710fu-jit-aprr-wx-and-proc-translated.patch
 0057-tb710fu-pipe2-retval-abi.patch
+0058-tb710fu-arm64-wine-shared-region-4k-x18.patch
