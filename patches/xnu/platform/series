@@ -49,3 +49,5 @@
 0058-tb710fu-arm64-wine-shared-region-4k-x18.patch
 0059-tb710fu-arm64-cross-arch-soft-pagezero.patch
 0060-tb710fu-arm64-wine-file-mmap-exec.patch
+0061-tb710fu-arm64-thread-set-x86-64-compat-trap.patch
+0062-tb710fu-arm64-disable-lv-entitlement.patch

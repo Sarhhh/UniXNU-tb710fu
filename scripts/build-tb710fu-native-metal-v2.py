@@ -82,6 +82,7 @@ DEVICE_NATIVE_METAL_PATCHES = (
     "patches/native-metal/0058-protected-iosurface-id-import.patch",
     "patches/native-metal/0059-limit-debug-planner-stack.patch",
     "patches/native-metal/0060-clone-cached-binning-shader.patch",
+    "patches/native-metal/0062-fallback-managed-storage-mode-to-shared.patch",
 )
 
 DEVICE_MESA_COMPILER_PATCHES = (
