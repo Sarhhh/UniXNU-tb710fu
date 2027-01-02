@@ -8,6 +8,8 @@ import Combine
 import Darwin
 import Foundation
 import IOKit
+import IOKit.ps
+import IOKit.pwr_mgt
 import SwiftUI
 
 private let kUnlockBlue = Color(red: 0.04, green: 0.52, blue: 1.0)
@@ -43,6 +45,14 @@ enum OPDNativeSleepPolicy {
 
     static func personalConsole() -> Bool { console().owner }
 
+    static func unlockedSeat() -> Bool {
+        let root = IORegistryGetRootEntry(kIOMainPortDefault)
+        guard root != 0 else { return false }
+        defer { IOObjectRelease(root) }
+        return IORegistryEntryCreateCFProperty(root, "IOConsoleLocked" as CFString,
+                                               kCFAllocatorDefault, 0)?.takeRetainedValue() as? Bool == false
+    }
+
     static func lockedUsers() -> [[String: Any]]? {
         let root = IORegistryGetRootEntry(kIOMainPortDefault)
         guard root != 0 else { return nil }
@@ -71,6 +81,110 @@ enum OPDNativeSleepPolicy {
     static func locked() -> Bool {
         let session = CGSessionCopyCurrentDictionary() as? [String: Any]
         return session?["CGSSessionScreenIsLocked"] as? Bool == true
+    }
+}
+
+// Use powerd's per-client HID inactivity notification, never an input tap,
+// synthesized event, global power preference or repeating timer.
+private enum OPDIdleActivity {
+    private typealias Callback = @convention(block) (UInt64, UInt64) -> Void
+    // IOPM copies this block for later delivery, after registration returns.
+    private typealias Register = @convention(c) (DispatchQueue, UInt32, @escaping Callback) -> UInt
+    private typealias Cancel = @convention(c) (UInt) -> Void
+    private typealias Setting = @convention(c) (CFString, CFString, UnsafeMutablePointer<Unmanaged<CFTypeRef>?>) -> IOReturn
+    private static func symbol<F>(_ name: String, as: F.Type) -> F? {
+        guard let address = dlsym(UnsafeMutableRawPointer(bitPattern: -2), name) else { return nil }
+        return unsafeBitCast(address, to: F.self)
+    }
+    private static let register = symbol("IOPMScheduleUserActivityLevelNotificationWithTimeout", as: Register.self)
+    private static let cancel = symbol("IOPMUnregisterNotification", as: Cancel.self)
+    private static let setting = symbol("IOPMCopyPMSetting", as: Setting.self)
+    private static var generation: UInt64 = 0
+    private static var handle: UInt = 0
+    private static var seconds: Int?
+    private static var wasActive = false
+
+    #if OPD_WINDOW_HOST_TEST
+    // Model IOPM retaining a captured block across the C call, even on a host
+    // without the tablet's write-only sysctls.
+    private static var retainedTestBlock: Callback?
+    static func verifyBlockLifetime() {
+        let keep: Register = { _, _, handler in
+            OPDIdleActivity.retainedTestBlock = handler
+            return 1
+        }
+        var result: UInt64 = 0
+        precondition(keep(.main, 111) { flags, _ in result = flags } == 1)
+        retainedTestBlock?(7, 0)
+        retainedTestBlock = nil
+        precondition(result == 7)
+        print("PASS idle activity: retained block survives registration")
+    }
+    #endif
+
+    static func timeout() -> Int? {
+        guard let setting, let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let source = IOPSGetProvidingPowerSourceType(info)?.takeUnretainedValue() else { return nil }
+        var result: Unmanaged<CFTypeRef>?
+        guard setting("Display Sleep Timer" as CFString, source, &result) == kIOReturnSuccess,
+              let n = result?.takeRetainedValue() as? NSNumber,
+              CFGetTypeID(n) == CFNumberGetTypeID(), (1...1440).contains(n.intValue) else { return nil }
+        return n.intValue * 60
+    }
+
+    static func idleTime() -> TimeInterval? {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOHIDSystem"))
+        guard service != 0 else { return nil }
+        defer { IOObjectRelease(service) }
+        guard let n = IORegistryEntryCreateCFProperty(service, "HIDIdleTime" as CFString,
+                  kCFAllocatorDefault, 0)?.takeRetainedValue() as? NSNumber else { return nil }
+        return n.doubleValue / 1e9
+    }
+
+    static func permitsIdle() -> Bool {
+        var raw: Unmanaged<CFDictionary>?
+        guard IOPMCopyAssertionsStatus(&raw) == kIOReturnSuccess,
+              let map = raw?.takeRetainedValue() as? [String: Any],
+              (map["PreventUserIdleDisplaySleep"] as? NSNumber)?.intValue == 0 else { return false }
+        return ["NoDisplaySleepAssertion", "InternalPreventDisplaySleep", "PreventDisplaySleep",
+                "DisplayWake", "DeclareUserActivity"].allSatisfy {
+            map[$0] == nil || (map[$0] as? NSNumber)?.intValue == 0
+        }
+    }
+
+    static func stop() {
+        generation &+= 1
+        if handle != 0 { cancel?(handle) }
+        handle = 0
+        wasActive = false
+        seconds = nil
+    }
+
+    static func update() {
+        // No observer is needed on old kernels, including the 45 s fallback.
+        var mib = [Int32](repeating: 0, count: 16)
+        var count = mib.count
+        guard sysctlnametomib("kern.tb710fu_idle_blank", &mib, &count) == 0,
+              let register, cancel != nil else { return }
+        let current = timeout()
+        if seconds == current && handle != 0 { return }
+        stop()
+        guard let current else { return }
+        seconds = current
+        let token = generation
+        handle = register(.main, UInt32(current - OPDIdleReturn.lead)) { flags, _ in
+            guard generation == token else { return }
+            let before = wasActive
+            wasActive = flags & 1 != 0
+            if wasActive { OPDUnlockDaemonClient.returnFromIdle() }
+            if timeout() != current {
+                DispatchQueue.main.async { if generation == token { update() } }
+                return
+            }
+            // No passive video, remote session, notification or launch-while-idle.
+            if before && flags == 0 { OPDUnlockDaemonClient.beginIdleReturn(timeout: current) }
+        }
+        NSLog("OPD idle observer=%d seconds=%d", handle != 0 ? 1 : 0, current)
     }
 }
 
@@ -110,12 +224,42 @@ final class OPDConsoleDisplayObserver {
     }
 }
 
+// The outgoing main queue can resume after the driver's 4.5 s fallback.
+// This bounded check has no access to the GUI's mutable ticket state. The
+// driver rejects loginReady on a different task, ticket or real wake.
+private extension OPDIdleLoginCheck {
+    func schedule(after delay: TimeInterval) {
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + delay) {
+            var check = self
+            let users = OPDNativeSleepPolicy.lockedUsers()
+            let board = OPDNativeSleepPolicy.board()
+            let phase = OPDLockDisplay.phase
+            let now = ProcessInfo.processInfo.systemUptime
+            switch check.observe(now: now, current: board, phase: phase, lockedUsers: users) {
+            case .stop: return
+            case .wait: check.schedule(after: 0.10)
+            case .confirm:
+                var word = OPDLockPresentation(ticket: request.ticket).word(.loginReady)
+                let rc = sysctlbyname("kern.tb710fu_lock_display", nil, nil, &word, MemoryLayout<Int32>.size)
+                let result = rc == 0 ? 0 : errno
+                NSLog("OPD idle confirmed edge=%u result=%d ms=%d", request.edge, result, Int((now - start) * 1000))
+            }
+        }
+    }
+}
+
 // The board can hold only the internal LEDs while WindowServer and the
 // normal login plugin switch consoles. Older kernels simply return ENOENT.
 // All lifecycle and loginwindow callbacks below run on the main queue.
 private enum OPDLockDisplay {
     private static var active: OPDLockPresentation?
     private static var panelSleep: OPDPanelSleep?
+    private static var parked: OPDIdleDisplay?
+    private static var parkGeneration: UInt64 = 0
+    private static var refreshes: UInt32 = 0
+    private static var earlyLogin = false
+    private static var legacyOnly = false
+    private static var missedUntil: TimeInterval = 0
     private static var covered = false
     private static var unavailable = false
     private static var activity: NSObjectProtocol?
@@ -130,6 +274,9 @@ private enum OPDLockDisplay {
 
     static var awaitingWake: Bool { active != nil && !covered && active?.switching == false }
     static var idle: Bool { active == nil }
+    static func switchPending(_ ticket: Int32) -> Bool {
+        active?.ticket == ticket && active?.switching == true
+    }
 
     // Bind the intent only to a new display ticket, after obtaining the
     // switch latch. Neither a normal lock nor a system sleep can create it.
@@ -157,25 +304,186 @@ private enum OPDLockDisplay {
 
     static func noteResignation() { panelSleep?.noteResignation() }
 
-    private static func send(_ cmd: OPDLockPresentation.Command,
-                             _ item: OPDLockPresentation) -> Bool {
-        let before = phase
+    private static func write(_ cmd: OPDLockPresentation.Command,
+                              _ item: OPDLockPresentation) -> Int32 {
         var word = item.word(cmd)
         let rc = sysctlbyname("kern.tb710fu_lock_display", nil, nil, &word, MemoryLayout<Int32>.size)
         let error = rc == 0 ? 0 : errno
         if error == ENOENT { unavailable = true }
+        return error
+    }
+
+    private static func send(_ cmd: OPDLockPresentation.Command,
+                             _ item: OPDLockPresentation) -> Bool {
+        let before = phase
+        let error = write(cmd, item)
         NSLog("OPD display command=%d result=%d before=%d", cmd.rawValue, error, before)
-        return rc == 0
+        return error == 0
+    }
+
+    private static func reserveIdle(_ standby: OPDIdleDisplay, _ item: OPDLockPresentation,
+                                    renewing: Bool) -> OPDIdleDisplay.Result {
+        if !legacyOnly {
+            var value = standby.parkWord(item.ticket)
+            let rc = sysctlbyname("kern.tb710fu_lock_park", nil, nil, &value, MemoryLayout<UInt64>.size)
+            if rc == 0 { return phase == 2 ? .covered : .armed }
+            let error = errno
+            // Only absence permits the time-limited legacy protocol. A stale
+            // edge or a competing owner must never turn into an ordinary ARM.
+            guard error == ENOENT else { return error == ESTALE ? .changed : .failed }
+            legacyOnly = true
+        }
+        return standby.reserve(renewing: renewing, current: OPDNativeSleepPolicy.board,
+                               phase: { phase }, send: { write($0, item) == 0 })
+    }
+
+    // The same compare-and-arm serializes a tap against the end of quick
+    // return. If ON got there first, never lock from this expired request.
+    static func claimIdleLogin(_ request: OPDIdleReturn) -> Bool {
+        guard idle, !unavailable else { return false }
+        var value = request.claimWord
+        guard sysctlbyname("kern.tb710fu_lock_park", nil, nil, &value, MemoryLayout<UInt64>.size) == 0 else { return false }
+        active = OPDLockPresentation(ticket: request.ticket)
+        earlyLogin = true
+        return true
+    }
+
+    // The lock notification can precede or follow the physical OFF edge.
+    // Wait briefly for both. A login window already covering the screen
+    // (including the panel's Sleep button) needs no new ticket.
+    static func displayParked() {
+        guard Thread.isMainThread, !unavailable,
+              panelSleep == nil, active?.switching != true else { return }
+        if let previous = parked {
+            // Duplicate OFF/lock notifications must not restart the timer.
+            // A missed intervening ON belongs to the previous display cycle.
+            guard let board = OPDNativeSleepPolicy.board(), !board.lit,
+                  board.edges != previous.board.edges else { return }
+            finish(reason: "idle_edge")
+        }
+        parkGeneration &+= 1
+        inspectPark(parkGeneration, attempt: 0)
+    }
+
+    private static func inspectPark(_ generation: UInt64, attempt: Int) {
+        guard generation == parkGeneration, !unavailable, panelSleep == nil,
+              active?.switching != true, OPDUnlockDaemonClient.mayParkDisplay else { return }
+        let board = OPDNativeSleepPolicy.board()
+        if parked != nil && (board?.lit == true || phase == 2) {
+            displayWaking()
+            return
+        }
+        let standby = board?.lit == false ? OPDIdleDisplay(board: board,
+            users: OPDNativeSleepPolicy.lockedUsers(), uid: geteuid(), now: Date().timeIntervalSince1970,
+            immediate: OPDNativeSleepPolicy.immediate(), enabled: OPDUnlockDaemonClient.canRequestDirectLock) : nil
+        if let previous = parked, let standby, previous != standby {
+            finish(reason: "idle_changed")
+            if previous.board.edges != standby.board.edges { displayParked() }
+            return
+        }
+        if let standby {
+            // A real OFF consumes an unclaimed menu cover. Do not confuse
+            // this with a pending platform sleep or an ongoing switch.
+            if covered && (0...1).contains(phase) {
+                finish(reason: "idle_park")
+                displayParked()
+                return
+            }
+            guard idle || parked != nil else { return }
+            let renew = parked != nil
+            let item = active ?? OPDLockPresentation(ticket: Int32.random(in: 1...0x1fffffff))
+            let result = reserveIdle(standby, item, renewing: renew)
+            if result == .armed || result == .covered {
+                active = item
+                parked = standby
+                if renew {
+                    if result == .armed { refreshes &+= 1 }
+                } else {
+                    refreshes = 0
+                    NSLog("OPD idle armed edge=%u", standby.board.edges ?? 0)
+                }
+                if result == .covered {
+                    displayWaking()
+                    return
+                }
+                if !legacyOnly {
+                    NSLog("OPD idle one shot edge=%u", standby.board.edges ?? 0)
+                    return
+                }
+                // Compatibility with the old 45-second ARM only.
+                DispatchQueue.main.asyncAfter(deadline: .now() + OPDIdleDisplay.refreshAfter) {
+                    guard parked == standby, active?.ticket == item.ticket else { return }
+                    inspectPark(generation, attempt: 0)
+                }
+                return
+            }
+        }
+        // The snapshot can be temporarily busy while the driver changes
+        // power. Never release a consumed reservation from this retry.
+        let delays = [0.08, 0.20, 0.48, 1.0, 2.0]
+        if attempt < delays.count {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delays[attempt]) {
+                inspectPark(generation, attempt: attempt + 1)
+            }
+        } else if parked != nil {
+            if phase == 2 { displayWaking() }
+            else { finish(reason: "idle_cancel") }
+        }
+    }
+
+    static func displayWaking() {
+        guard Thread.isMainThread else { return }
+        guard let standby = parked, let item = active else {
+            guard OPDNativeSleepPolicy.board()?.lit != false else { return }
+            parkGeneration &+= 1
+            // The controller may not have run at all during display sleep.
+            // Leave an already-visible native lock lit in this case too.
+            if idle, !unavailable, OPDUnlockDaemonClient.mayParkDisplay,
+               OPDNativeSleepPolicy.locked(), phase == 0 {
+                missedUntil = ProcessInfo.processInfo.systemUptime + 3
+                NSLog("OPD idle wake unarmed")
+            }
+            return
+        }
+        let state = phase
+        if state == 1 && OPDNativeSleepPolicy.board() == standby.board { return }
+        parkGeneration &+= 1
+        parked = nil
+        NSLog("OPD idle wake edge=%u phase=%d refresh=%u", standby.board.edges ?? 0, state, refreshes)
+        if state == 2 {
+            // Both LED drivers were held at logical ON. Use this same cover.
+            covered = true
+            expireUnused(item, sleep: false)
+        } else {
+            // A suspended controller can miss its refresh. Do not briefly
+            // turn an already visible native lock black a second time.
+            missedUntil = ProcessInfo.processInfo.systemUptime + 3
+            finish(reason: "idle_missed")
+        }
+    }
+
+    static func cancelPark(_ reason: String) {
+        parkGeneration &+= 1
+        missedUntil = 0
+        if parked != nil { finish(reason: reason) }
     }
 
     static func prepare(sleep: Bool) {
         guard Thread.isMainThread, !unavailable else { return }
+        if !sleep && earlyLogin { return }
         if sleep { finish(reason: "newsleep") }
+        if !sleep && parked != nil { displayWaking() }
+        guard parked == nil else { return }
         if covered { return }
+        if !sleep && ProcessInfo.processInfo.systemUptime < missedUntil { return }
         let item = active ?? OPDLockPresentation(ticket: Int32.random(in: 1...0x1fffffff))
         guard send(sleep ? .arm : .cover, item) else { return }
         active = item
         covered = !sleep
+        expireUnused(item, sleep: sleep)
+    }
+
+    private static func expireUnused(_ item: OPDLockPresentation, sleep: Bool) {
         // Drop stale client state after cancelled sleep or failed switch.
         // The independent kernel deadline always runs before the latter.
         DispatchQueue.main.asyncAfter(deadline: .now() + (sleep ? 45 : 5)) {
@@ -245,6 +553,10 @@ private enum OPDLockDisplay {
 
     static func finish(reason: String, handoff: Bool = false) {
         guard Thread.isMainThread, let item = active else { return }
+        let early = earlyLogin
+        earlyLogin = false
+        parkGeneration &+= 1
+        parked = nil
         active = nil
         panelSleep = nil
         covered = false
@@ -253,6 +565,10 @@ private enum OPDLockDisplay {
             activity = nil
         }
         NSLog("OPD display release reason=%@", reason)
+        if early {
+            OPDUnlockDaemonClient.endEarlyLogin(timedOut: reason == "timeout")
+            if reason == "console", phase == 1, send(.loginReady, item) { return }
+        }
         if !handoff { _ = send(.release, item) }
     }
 }
@@ -348,6 +664,8 @@ final class OPDUnlockDaemonClient {
     /// off-console BEFORE WindowServer's Display Wake can order-out the curtain window, permanently
     /// stranding an opaque black layer=2147483646 overlay over the desktop after unlock!
     private static var displayIsAsleep: Bool = false
+    private static var quickReturn: OPDIdleReturn?
+    private static var earlyFallback: Int32?
     private static var sleepCycle = OPDSleepLockCycle()
     private static var pendingSwitchOnDisplayWake: Bool = false
     private static var pendingSwitchSource: String = "display_wake"
@@ -398,17 +716,125 @@ final class OPDUnlockDaemonClient {
         return CGDisplayIsAsleep(panel == kCGNullDirectDisplay ? CGMainDisplayID() : panel) != 0
     }
 
-    private static func displayIsObscured() -> Bool {
+    private static func displayIsObscured(earlyBlank: Bool = false) -> Bool {
         cacheLock.lock()
         let flag = displayIsAsleep || sleepCycle.holdsSwitch(now: ProcessInfo.processInfo.systemUptime)
         cacheLock.unlock()
-        return flag || tabletDisplayIsAsleep() || OPDNativeSleepPolicy.panelLit() == false ||
+        return flag || tabletDisplayIsAsleep() || (!earlyBlank && OPDNativeSleepPolicy.panelLit() == false) ||
             hasActiveSleepCurtainWindow()
+    }
+
+    static func startIdleObserver() { OPDIdleActivity.update() }
+    #if OPD_WINDOW_HOST_TEST
+    static func verifyIdleObserver() { OPDIdleActivity.verifyBlockLifetime() }
+    #endif
+
+    private static func blank(_ request: OPDIdleReturn, off: Bool) -> Bool {
+        var word = request.word(off: off)
+        return sysctlbyname("kern.tb710fu_idle_blank", nil, nil, &word, MemoryLayout<UInt64>.size) == 0
+    }
+
+    private static func quietDesktop() -> Bool {
+        guard OPDLockDisplay.idle, mayParkDisplay, canRequestDirectLock,
+              OPDNativeSleepPolicy.immediate() == true,
+              OPDNativeSleepPolicy.unlockedSeat(),
+              OPDPanelDisplayID() != kCGNullDirectDisplay,
+              CGDisplayIsInMirrorSet(OPDPanelDisplayID()) == 0, NSScreen.screens.count == 1,
+              OPDIdleActivity.permitsIdle() else { return false }
+        let console = OPDNativeSleepPolicy.console()
+        return console.owner && !console.locked
+    }
+
+    fileprivate static func beginIdleReturn(timeout: Int) {
+        guard Thread.isMainThread, quickReturn == nil, quietDesktop(),
+              !displayIsObscured(), OPDLockDisplay.phase == 0,
+              let request = OPDIdleReturn(uid: geteuid(),
+                session: CGSessionCopyCurrentDictionary() as? [String: Any],
+                board: OPDNativeSleepPolicy.board(), now: ProcessInfo.processInfo.systemUptime,
+                timeout: timeout, inactive: OPDIdleActivity.idleTime(), allowed: true,
+                ticket: Int32.random(in: 1...0x1fffffff)), blank(request, off: true) else { return }
+        quickReturn = request
+        NSLog("OPD idle preview edge=%u", request.edge)
+        DispatchQueue.main.asyncAfter(deadline: .now() + OPDIdleReturn.duration) {
+            guard quickReturn?.ticket == request.ticket else { return }
+            completeIdleReturn(request)
+        }
+    }
+
+    fileprivate static func returnFromIdle() {
+        guard let request = quickReturn else { return }
+        quickReturn = nil
+        // A power tap has already consumed the OFF edge. Only restore
+        // the same still-dark, unlocked desktop on external activity.
+        guard request.owns(OPDNativeSleepPolicy.board(), CGSessionCopyCurrentDictionary() as? [String: Any]),
+              !displayIsObscured(earlyBlank: true), OPDNativeSleepPolicy.unlockedSeat() else { return }
+        _ = blank(request, off: false)
+    }
+
+    private static func completeIdleReturn(_ request: OPDIdleReturn) {
+        guard quietDesktop(), let switchToLogin = sacSwitchToLoginWindowFn,
+              !displayIsObscured(earlyBlank: true),
+              request.owns(OPDNativeSleepPolicy.board(), CGSessionCopyCurrentDictionary() as? [String: Any]),
+              request.ready(now: ProcessInfo.processInfo.systemUptime, timeout: OPDIdleActivity.timeout(),
+                            inactive: OPDIdleActivity.idleTime(), allowed: true),
+              tryAcquireLockSwitchLatch() else { returnFromIdle(); return }
+        quickReturn = nil
+        // A power tap can win the race at the five-second boundary.
+        guard OPDLockDisplay.claimIdleLogin(request) else {
+            cacheLock.lock()
+            switchedForCurrentLock = false
+            cacheLock.unlock()
+            return
+        }
+        // Physical OFF alone is ours. Display sleep and a WindowServer
+        // curtain always veto this session switch.
+        guard !displayIsObscured(earlyBlank: true), OPDNativeSleepPolicy.unlockedSeat(),
+              request.owns(OPDNativeSleepPolicy.board(), CGSessionCopyCurrentDictionary() as? [String: Any]),
+              request.ready(now: ProcessInfo.processInfo.systemUptime, timeout: OPDIdleActivity.timeout(),
+                            inactive: OPDIdleActivity.idleTime(), allowed: OPDIdleActivity.permitsIdle()) else {
+            cacheLock.lock()
+            switchedForCurrentLock = false
+            cacheLock.unlock()
+            OPDLockDisplay.finish(reason: "idle_obscured")
+            OPDLockDisplay.displayParked()
+            return
+        }
+        NSLog("OPD idle login edge=%u", request.edge)
+        earlyFallback = request.ticket
+        OPDLockDisplay.switching()
+        OPDIdleLoginCheck(request, start: ProcessInfo.processInfo.systemUptime).schedule(after: 1)
+        switchToLogin()
+        // A void switch can be ignored. Only protect the original session
+        // if the same ticket is pending and loginwindow never took over.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) {
+            guard earlyFallback == request.ticket, OPDLockDisplay.switchPending(request.ticket),
+                  !displayIsObscured(earlyBlank: true), OPDNativeSleepPolicy.unlockedSeat(),
+                  let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+                  session["kCGSSessionOnConsoleKey"] as? Bool == true,
+                  session["kCGSSessionAuditIDKey"] as? UInt32 == request.audit,
+                  OPDNativeSleepPolicy.personalConsole(), !OPDNativeSleepPolicy.locked(),
+                  ProcessInfo.processInfo.systemUptime - request.start < 9.4 else { return }
+            earlyFallback = nil
+            requestNativeLock()
+        }
+    }
+
+    fileprivate static func endEarlyLogin(timedOut: Bool) {
+        earlyFallback = nil
+        guard timedOut, OPDNativeSleepPolicy.personalConsole() else { return }
+        cacheLock.lock()
+        switchedForCurrentLock = false
+        cacheLock.unlock()
+        if OPDNativeSleepPolicy.locked() {
+            DispatchQueue.main.async { coverConfirmedLock() }
+        }
     }
 
     // During descent only remember eligibility. Even an explicit native lock
     // can cause user activity while the display and keyboard are powering down.
     static func noteSystemWillSleep() -> Bool {
+        quickReturn = nil
+        earlyFallback = nil
         OPDLockDisplay.cancelPanelSleep()
         let session = OPDNativeSleepPolicy.console()
         let eligible = session.owner && !session.locked &&
@@ -540,6 +966,9 @@ final class OPDUnlockDaemonClient {
     }
 
     static func noteSessionResigned() {
+        quickReturn = nil
+        earlyFallback = nil
+        OPDLockDisplay.cancelPark("resigned")
         OPDLockDisplay.noteResignation()
         cacheLock.lock()
         sleepCycle.end()
@@ -551,16 +980,22 @@ final class OPDUnlockDaemonClient {
     }
 
     static func noteDisplayDidSleep() {
+        quickReturn = nil
+        earlyFallback = nil
         OPDLockDisplay.cancelPanelSleep()
         cacheLock.lock()
         displayIsAsleep = true
         sleepCycle.displayChanged(lit: false)
         wakeRetryGeneration &+= 1
         cacheLock.unlock()
+        OPDLockDisplay.displayParked()
     }
 
     static func noteDisplayDidWake() {
+        quickReturn = nil
+        OPDIdleActivity.update()
         NSLog("OPD wake display")
+        OPDLockDisplay.displayWaking()
         cacheLock.lock()
         displayIsAsleep = false
         sleepCycle.displayChanged(lit: true)
@@ -624,7 +1059,9 @@ final class OPDUnlockDaemonClient {
     }
 
     static func resetLockSwitchLatch(source: String = "unlock") {
+        earlyFallback = nil
         if OPDNativeSleepPolicy.personalConsole() && !OPDNativeSleepPolicy.locked() {
+            OPDLockDisplay.cancelPark("unlock")
             OPDLockDisplay.finish(reason: "desktop")
         }
         cacheLock.lock()
@@ -679,6 +1116,18 @@ final class OPDUnlockDaemonClient {
         getCachedAuthDBEnabled() == true && sacSwitchToLoginWindowFn != nil && sacLockScreenImmediateFn != nil
     }
 
+    static var mayParkDisplay: Bool {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return !switchedForCurrentLock && !sleepCycle.holdsSwitch(now: ProcessInfo.processInfo.systemUptime)
+    }
+
+    static func stopDisplayGuard() {
+        OPDIdleActivity.stop()
+        returnFromIdle()
+        OPDLockDisplay.cancelPark("quit")
+    }
+
     static func armDisplayForSleep() {
         OPDLockDisplay.prepare(sleep: true)
         guard OPDLockDisplay.awaitingWake else { return }
@@ -698,6 +1147,10 @@ final class OPDUnlockDaemonClient {
     static func coverConfirmedLock(registry: Bool = false) {
         tryBoardWake(registry ? "registry" : "locked")
         guard canRequestDirectLock else { return }
+        if OPDNativeSleepPolicy.board()?.lit == false {
+            OPDLockDisplay.displayParked()
+            return
+        }
         cacheLock.lock()
         let skip = switchedForCurrentLock || displayIsAsleep ||
             sleepCycle.holdsSwitch(now: ProcessInfo.processInfo.systemUptime)

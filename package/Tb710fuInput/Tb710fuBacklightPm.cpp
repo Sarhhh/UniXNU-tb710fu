@@ -741,14 +741,116 @@ struct LockDisplay {
     int ticket;
     LockDisplayStage stage;
     unsigned retries;
+    task_t parkedTask;
+    uint32_t parkedEdge;
 };
 LockDisplay gLockDisplay{};
+
+// Before WindowServer sleeps, the ordinary dark-panel input path makes a
+// power tap a wake, not a second request to sleep. This temporary blank is
+// separate from the once-only lock reservation. It is never an unlock.
+struct IdleBlank {
+    thread_call_t fallback;
+    uint64_t until;
+    uint32_t edge, ticket;
+    int pid;
+    bool transferable, claiming;
+};
+static IdleBlank gIdleBlank{};
+static void endIdleBlank()
+{
+    gIdleBlank.claiming = false;
+    if (gIdleBlank.until) {
+        gIdleBlank.until = 0;
+        thread_call_cancel(gIdleBlank.fallback);
+    }
+}
+
+// A real display or platform OFF may arrive during an early blank. Pass
+// that exact OFF to the first native owner, without a second edge or I2C.
+// A manual power-button OFF or a cover closure cannot be claimed this way.
+static bool adoptIdleBlankLocked(uint32_t *generation)
+{
+    const bool adopt = generation && gIdleBlank.transferable &&
+        tb710fu_backlight_is_off() && tb710fu_backlight_power_gen() == gIdleBlank.edge &&
+        tb710fu_cover_is_closed() != 1;
+    endIdleBlank();
+    gIdleBlank.transferable = false;
+    if (adopt) *generation = gIdleBlank.edge;
+    return adopt;
+}
+
+// Only a confirmed OFF edge may use a non-timed arm. Hold a task reference,
+// never a proc reference (which can block exit/exec). Retire it outside the
+// I2C lock as soon as the arm is consumed, cancelled or found stale.
+static void unlockDisplayTransition(IOLock *lock)
+{
+    task_t drop = nullptr;
+    if (gLockDisplay.stage != kNextWake || gLockDisplay.until != 0) {
+        drop = gLockDisplay.parkedTask;
+        gLockDisplay.parkedTask = nullptr;
+    }
+    IOLockUnlock(lock);
+    if (drop) task_deallocate(drop);
+}
 
 static uint64_t lockDeadline(unsigned ms)
 {
     uint64_t when;
     clock_interval_to_deadline(ms, kMillisecondScale, &when);
     return when;
+}
+
+static void idleBlankTimeout(thread_call_param_t, thread_call_param_t);
+static void forgetLockDisplay();
+
+static bool allowIdleBlankLocked(bool on, uint64_t word, int pid)
+{
+    if (tb710fu_backlight_native_is_zero() ||
+        tb710fu_cover_is_closed() == 1 || gBlPanelLevelUncertain) return false;
+    const uint32_t edge = tb710fu_backlight_power_gen();
+    const uint32_t ticket = static_cast<uint32_t>(word) >> 1;
+    if (on) {
+        if (!gIdleBlank.until || gIdleBlank.edge != edge) return false;
+        if (!pid) {
+            if (word != gIdleBlank.until || mach_absolute_time() < word) return false;
+            if (gIdleBlank.claiming && gLockDisplay.stage == kNextWake &&
+                gLockDisplay.owner == gIdleBlank.pid &&
+                gLockDisplay.ticket == static_cast<int>(gIdleBlank.ticket)) forgetLockDisplay();
+            return gLockDisplay.stage == kResting;
+        }
+        return gLockDisplay.stage == kResting && edge == word >> 32 &&
+               gIdleBlank.pid == pid && gIdleBlank.ticket == ticket &&
+               mach_absolute_time() < gIdleBlank.until;
+    }
+    if (gLockDisplay.stage != kResting || edge != word >> 32 ||
+        tb710fu_backlight_is_off() || !panel_level_supported() ||
+        mach_absolute_time() < gLockDisplay.cooldown) return false;
+    if (!gIdleBlank.fallback) {
+        gIdleBlank.fallback = thread_call_allocate_with_options(idleBlankTimeout, nullptr,
+            THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+    }
+    return gIdleBlank.fallback != nullptr;
+}
+
+static void startIdleBlankLocked(uint64_t word, int pid)
+{
+    gIdleBlank.transferable = true;
+    gIdleBlank.claiming = false;
+    gIdleBlank.edge = tb710fu_backlight_power_gen();
+    gIdleBlank.ticket = static_cast<uint32_t>(word) >> 1;
+    gIdleBlank.pid = pid;
+    gIdleBlank.until = lockDeadline(6200);
+    thread_call_enter1_delayed(gIdleBlank.fallback,
+        reinterpret_cast<thread_call_param_t>(gIdleBlank.until), gIdleBlank.until);
+}
+
+static int darkenIdlePanelLocked()
+{
+    const int rc = physical_backlight_op(kOpPowerOff, 0, true);
+    if (rc && physical_backlight_op(kOpPowerOn, 0, true))
+        gBlPanelLevelUncertain = true;
+    return rc;
 }
 
 static void forgetLockDisplay()
@@ -808,15 +910,30 @@ static void lockDisplayTimeout(thread_call_param_t, thread_call_param_t deadline
 
 static void expireLockArm()
 {
-    if (gLockDisplay.stage == kNextWake && mach_absolute_time() >= gLockDisplay.until)
+    if (gLockDisplay.stage != kNextWake) return;
+    if (gLockDisplay.until) {
+        if (mach_absolute_time() >= gLockDisplay.until) forgetLockDisplay();
+        return;
+    }
+    const task_t owner = gLockDisplay.parkedTask;
+    if (!owner || !task_is_active(owner) || task_is_halting(owner) ||
+        !tb710fu_backlight_is_off() || tb710fu_backlight_power_gen() != gLockDisplay.parkedEdge)
         forgetLockDisplay();
 }
 
-static int requestLockDisplayLocked(int command, int pid, int ticket)
+static int requestLockDisplayLocked(int command, int pid, int ticket, bool claiming = false)
 {
     expireLockArm();
     if (gLockDisplay.owner && (gLockDisplay.owner != pid || gLockDisplay.ticket != ticket))
         return EBUSY;
+    if (command == 3) {
+        if (!gIdleBlank.claiming || gLockDisplay.stage != kNextWake ||
+            current_task() != gLockDisplay.parkedTask) return EINVAL;
+        endIdleBlank();
+        return revealLockDisplay();
+    }
+    if (gLockDisplay.stage == kNextWake && gLockDisplay.parkedTask &&
+        (command != 0 || current_task() != gLockDisplay.parkedTask)) return EBUSY;
     if (gLockDisplay.stage == kRestoring) return EBUSY;
     if (command == 0) return revealLockDisplay();
     if (mach_absolute_time() < gLockDisplay.cooldown) return EBUSY;
@@ -830,6 +947,7 @@ static int requestLockDisplayLocked(int command, int pid, int ticket)
     gLockDisplay.owner = pid;
     gLockDisplay.ticket = ticket;
     if (command == 1 || tb710fu_backlight_is_off()) {
+        if (!claiming) endIdleBlank();
         if (gLockDisplay.stage != kNextWake) {
             gLockDisplay.stage = kNextWake;
             gLockDisplay.until = lockDeadline(45000);
@@ -847,9 +965,9 @@ static int requestLockDisplayLocked(int command, int pid, int ticket)
 
 static int run_backlight_op(BlOp op, uint32_t level)
 {
-    expireLockArm();
     const bool litRequest = op == kOpPowerOn || (op == kOpSetLevel && level);
     const bool offRequest = op == kOpPowerOff || (op == kOpSetLevel && !level);
+    if (litRequest) expireLockArm();
     if (litRequest && tb710fu_backlight_is_off() && gLockDisplay.stage == kNextWake) {
         if (panel_level_supported() && !gBlPanelLevelUncertain &&
             !gEngines[0].curLevel && !gEngines[1].curLevel) {
@@ -920,7 +1038,8 @@ void apply_native_brightness(thread_call_param_t, thread_call_param_t)
     const uint32_t level = static_cast<uint32_t>(request);
     if (level == kNativeLevelOff) {
         IOLockUnlock(lock);
-        if (!tb710fu_backlight_is_off() && tb710fu_backlight_power(false)) {
+        uint32_t edge = 0;
+        if (tb710fu_backlight_park(&edge)) {
             __atomic_store_n(&gBlNativeOffTicks, mach_absolute_time(), __ATOMIC_RELEASE);
             __atomic_store_n(&gBlNativeSuppressedLogged, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&gBlNativeOwnsOff, 1u, __ATOMIC_RELEASE);
@@ -975,21 +1094,65 @@ extern "C" int tb710fu_lock_display_state(void)
     IOLockLock(lock);
     expireLockArm();
     int state = gLockDisplay.stage;
-    IOLockUnlock(lock);
+    unlockDisplayTransition(lock);
     return state;
+}
+
+extern "C" int tb710fu_lock_display_park(uint64_t value, int pid)
+{
+    const uint32_t edge = static_cast<uint32_t>(value >> 32);
+    const bool claiming = (value & 0x80000000u) != 0;
+    const uint32_t ticket = static_cast<uint32_t>(value) & 0x7fffffffu;
+    if (pid <= 0 || !ticket || ticket > 0x1fffffffu) return EINVAL;
+    task_t owner = current_task();
+    if (IOUserClient::clientHasPrivilege(owner, kIOClientPrivilegeConsoleUser)
+        != kIOReturnSuccess) return EPERM;
+    IOLock *lock = ensure_bl_lock();
+    if (!lock) return ENOMEM;
+    task_reference(owner);
+    IOLockLock(lock);
+    expireLockArm();
+    int rc = EBUSY;
+    if (!tb710fu_backlight_is_off() || tb710fu_backlight_power_gen() != edge) {
+        rc = ESTALE;
+    } else if (claiming && !allowIdleBlankLocked(true, (uint64_t(edge) << 32) | (ticket << 1), pid)) {
+        rc = ESTALE;
+    } else if (gLockDisplay.stage == kResting) {
+        // Reuse the same checks, ownership and watchdog as ordinary ARM.
+        // No hardware writes, delayed callbacks or simulated wakes on OFF.
+        rc = requestLockDisplayLocked(1, pid, static_cast<int>(ticket), claiming);
+        if (!rc) {
+            task_t stale = gLockDisplay.parkedTask;
+            gLockDisplay.parkedTask = owner;
+            gLockDisplay.parkedEdge = edge;
+            gLockDisplay.until = 0;
+            if (claiming) {
+                // Keep a failure deadline until actual console departure.
+                // A normal native OFF/ON cancels this independently.
+                gIdleBlank.claiming = true;
+                gIdleBlank.until = lockDeadline(4500);
+                thread_call_enter1_delayed(gIdleBlank.fallback,
+                    reinterpret_cast<thread_call_param_t>(gIdleBlank.until), gIdleBlank.until);
+            }
+            owner = stale;
+        }
+    }
+    unlockDisplayTransition(lock);
+    if (owner) task_deallocate(owner);
+    return rc;
 }
 
 extern "C" int tb710fu_lock_display_request(int value, int pid)
 {
     const int command = value & 3;
-    if (pid <= 0 || value < 4 || command > 2) return EINVAL;
-    if (command && IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeConsoleUser)
+    if (pid <= 0 || value < 4) return EINVAL;
+    if ((command == 1 || command == 2) && IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeConsoleUser)
                        != kIOReturnSuccess) return EPERM;
     IOLock *lock = ensure_bl_lock();
     if (!lock) return ENOMEM;
     IOLockLock(lock);
     const int rc = requestLockDisplayLocked(command, pid, value >> 2);
-    IOLockUnlock(lock);
+    unlockDisplayTransition(lock);
     return rc;
 }
 
@@ -1144,7 +1307,7 @@ extern "C" int tb710fu_backlight_snapshot(uint32_t *edges, uint64_t *awakeMs,
 
 // For a sleep transition, capture or check the physical edge under the
 // same lock as the I2C operation. Ordinary requests remain idempotent.
-static bool changeBacklightPower(bool on, uint32_t *ticket)
+static bool changeBacklightPower(bool on, uint32_t *ticket, uint64_t idle = 0, int pid = 0)
 {
     IOLock *lock = ensure_bl_lock();
     if (!lock) return false;
@@ -1163,9 +1326,18 @@ static bool changeBacklightPower(bool on, uint32_t *ticket)
         return false;
     }
     const bool currentlyOff = (__atomic_load_n(&gBlPanelOff, __ATOMIC_ACQUIRE) != 0u);
+    if (idle && !allowIdleBlankLocked(on, idle, pid)) {
+        IOLockUnlock(lock);
+        return false;
+    }
+    if (!idle && !on && currentlyOff) {
+        const bool adopted = adoptIdleBlankLocked(ticket);
+        IOLockUnlock(lock);
+        return !ticket || adopted;
+    }
     if (currentlyOff != on) {
         IOLockUnlock(lock);
-        return !ticket;
+        return !ticket && !idle;
     }
     if (ticket && on && *ticket != __atomic_load_n(&gBlPowerGen, __ATOMIC_ACQUIRE)) {
         IOLockUnlock(lock);
@@ -1175,9 +1347,15 @@ static bool changeBacklightPower(bool on, uint32_t *ticket)
      * remain dark while WindowServer prepares the new session. */
     // A delayed successful relight must not end the next sleep request.
     const uint64_t penToken = on ? tb710fu_pen_sleep_token() : 0;
-    gBlLastResult = run_backlight_op(on ? kOpPowerOn : kOpPowerOff, 0u);
+    if (idle && !on) {
+        gBlLastResult = darkenIdlePanelLocked();
+    } else {
+        gBlLastResult = run_backlight_op(on ? kOpPowerOn : kOpPowerOff, 0u);
+    }
     if (gBlLastResult == 0) {
         accountPanelEdge(on);
+        if (idle && !on) startIdleBlankLocked(idle, pid);
+        else { endIdleBlank(); gIdleBlank.transferable = false; }
         if (ticket && !on) *ticket = __atomic_load_n(&gBlPowerGen, __ATOMIC_RELAXED);
         __atomic_store_n(&gBlPanelOff, on ? 0u : 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&native_legacy_panel_off, on ? 0u : 1u, __ATOMIC_RELEASE);
@@ -1197,7 +1375,7 @@ static bool changeBacklightPower(bool on, uint32_t *ticket)
                on ? "ON" : "OFF", gBlLastResult, gEngines[0].failure, gEngines[1].failure);
     }
     const bool ok = (gBlLastResult == 0);
-    IOLockUnlock(lock);
+    unlockDisplayTransition(lock);
     if (ok) notifyPanelChange();
     // Wake the dark-panel CPU/GPU governor waits before the first UI frame.
     if (ok && on) tb710fu_interaction_started(mach_absolute_time());
@@ -1245,6 +1423,8 @@ extern "C" int tb710fu_backlight_set_level(uint32_t level)
     const uint64_t penToken = waking ? tb710fu_pen_sleep_token() : 0;
     gBlLastResult = run_backlight_op(kOpSetLevel, level);
     if (gBlLastResult == 0) {
+        endIdleBlank();
+        gIdleBlank.transferable = false;
         ++gBlSets;
         if (waking || sleeping) accountPanelEdge(waking);
         __atomic_store_n(&gBlPanelOff, level == 0u ? 1u : 0u, __ATOMIC_RELEASE);
@@ -1257,11 +1437,29 @@ extern "C" int tb710fu_backlight_set_level(uint32_t level)
     }
     if (gBlLastResult != 0) ++gBlFailures;
     const int rc = gBlLastResult;
-    IOLockUnlock(lock);
+    unlockDisplayTransition(lock);
     if (!rc && (waking || sleeping)) notifyPanelChange();
     if (!rc && waking) tb710fu_interaction_started(mach_absolute_time());
     if (!rc && penToken) tb710fu_pen_sleep_relit(penToken);
     return rc;
+}
+
+namespace {
+static void idleBlankTimeout(thread_call_param_t, thread_call_param_t deadline)
+{
+    // A stopped controller must not leave an unlocked display blank. Never
+    // override native display sleep, a closed lid, another OFF or a handoff.
+    (void)changeBacklightPower(true, nullptr, reinterpret_cast<uintptr_t>(deadline));
+}
+}
+
+extern "C" int tb710fu_idle_blank(uint64_t value, int pid)
+{
+    const uint32_t ticket = static_cast<uint32_t>(value) >> 1;
+    if (pid <= 0 || !ticket || ticket > 0x1fffffffu) return EINVAL;
+    if (IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeConsoleUser)
+        != kIOReturnSuccess) return EPERM;
+    return changeBacklightPower(!(value & 1), nullptr, value, pid) ? 0 : EBUSY;
 }
 
 extern "C" int tb710fu_backlight_panel_get(int *percent)

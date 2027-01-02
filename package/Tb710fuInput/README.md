@@ -83,6 +83,34 @@ Brightness changes during a hold update the saved level. The display PM
 edge, touch and standby counters follow logical power. This transition
 has no effect on authentication, input routing or any external display.
 
+After a confirmed idle lock on a dark display, a console client can instead
+write one 64-bit `(edges << 32) | ticket` to `kern.tb710fu_lock_park`. Pass
+the current OFF counter from `kern.tb710fu_standby_status` and the same
+nonzero 29-bit ticket used for release. The brightness lock serializes this
+check against ON. A lit panel or a stale counter returns `ESTALE`. The
+reservation is valid only on this OFF edge while the owning task is alive.
+It schedules no timer or wakeup. State reads and cancellation use the
+original interface. At the first logical ON the existing 4.5 s deadline
+applies without extension. Cancel on unlock, session changes and before
+arming platform sleep. Older kernels return `ENOENT` for the new name.
+
+`kern.tb710fu_idle_blank` optionally starts a short **display-only** blank
+before a desktop would naturally time out. Its 64-bit input is
+`(edges << 32) | (ticket << 1) | off`. The current console can request OFF
+on a lit panel. Its exact PID, ticket and resulting OFF generation can
+cancel the request on activity. A physical wake uses the ordinary dark
+input path. A 6.2 s fallback restores an abandoned blank unless native
+sleep, the lid, a new edge or a lock transaction has taken over. This is
+independent of the 4.5 s bound after logical ON. No password or macOS lock
+policy is read or changed by either driver endpoint.
+
+For early login only, set bit 31 of the low word in `tb710fu_lock_park`.
+The original blank, PID, ticket, generation and deadline must still match.
+The fallback then allows up to 4.5 s for command 3 on the original ticket
+after confirmed console departure. Ordinary release remains command 0.
+An actual native or platform OFF can take ownership of the same early
+edge, so cancelled sleep can return it without touching a later edge.
+
 For a hardware smoke test, move the slider to 25%, 50%, and 100%. The two SY7758
 levels reported by the CDC `bl` command should agree and the panel should visibly dim
 or brighten at each step. Then set 25%, wait for display sleep, and verify both

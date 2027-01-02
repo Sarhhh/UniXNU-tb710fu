@@ -1619,6 +1619,7 @@ thread_call_t gWranglerBacklightCall;
 
 void applyWranglerBacklight(thread_call_param_t, thread_call_param_t)
 {
+    uint32_t edge = 0;
     const bool on = __atomic_load_n(&gWranglerDesired, __ATOMIC_ACQUIRE) != 0;
     if (on) {
         if (__atomic_load_n(&gWranglerOwnsOff, __ATOMIC_ACQUIRE)) {
@@ -1629,8 +1630,8 @@ void applyWranglerBacklight(thread_call_param_t, thread_call_param_t)
                 __atomic_store_n(&gWranglerOwnsOff, 0u, __ATOMIC_RELEASE);
             }
         }
-    } else if (!tb710fu_backlight_is_off() && tb710fu_backlight_power(false)) {
-        __atomic_store_n(&gWranglerOffGen, tb710fu_backlight_power_gen(), __ATOMIC_RELEASE);
+    } else if (tb710fu_backlight_park(&edge)) {
+        __atomic_store_n(&gWranglerOffGen, edge, __ATOMIC_RELEASE);
         __atomic_store_n(&gWranglerOwnsOff, 1u, __ATOMIC_RELEASE);
     }
     tb710fu_dp_note_power(on ? "wrangler-up" : "wrangler-down");
@@ -1752,6 +1753,7 @@ bool blankWakeSuppressElapsed()
 
 void applyBlankBacklight(thread_call_param_t, thread_call_param_t)
 {
+    uint32_t edge = 0;
     const bool on = __atomic_load_n(&gBlankDesired, __ATOMIC_ACQUIRE) != 0;
     if (on) {
         if (tb710fu_backlight_native_is_zero()) {
@@ -1794,8 +1796,8 @@ void applyBlankBacklight(thread_call_param_t, thread_call_param_t)
                 printf("TB710FU GopDisplay: blank wake -> backlight ON\n");
             }
         }
-    } else if (!tb710fu_backlight_is_off() && tb710fu_backlight_power(false)) {
-        __atomic_store_n(&gBlankOffGen, tb710fu_backlight_power_gen(), __ATOMIC_RELEASE);
+    } else if (tb710fu_backlight_park(&edge)) {
+        __atomic_store_n(&gBlankOffGen, edge, __ATOMIC_RELEASE);
         __atomic_store_n(&gBlankSleepTicks, mach_absolute_time(), __ATOMIC_RELEASE);
         __atomic_store_n(&gBlankSuppressedLogged, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gBlankOwnsOff, 1u, __ATOMIC_RELEASE);

@@ -48,6 +48,8 @@ int tb710fu_backlight_panel_get(int *percent);
 int tb710fu_backlight_panel_set(int percent);
 int tb710fu_lock_display_state(void);
 int tb710fu_lock_display_request(int value, int pid);
+int tb710fu_lock_display_park(uint64_t value, int pid);
+int tb710fu_idle_blank(uint64_t value, int pid);
 bool tb710fu_backlight_start_native(int *percent);
 void tb710fu_backlight_submit_native(uint64_t bits);
 

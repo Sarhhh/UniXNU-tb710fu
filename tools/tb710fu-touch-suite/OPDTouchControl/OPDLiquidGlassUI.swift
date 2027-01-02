@@ -849,6 +849,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         // Use .deliverImmediately (NOT default .coalesce) so distnoted never holds
         // com.apple.screenIsLocked until the user wakes/taps the native lock screen!
         consoleDisplayObserver = OPDConsoleDisplayObserver()
+        OPDUnlockDaemonClient.startIdleObserver()
         NSLog("OPD display observing=%d", consoleDisplayObserver == nil ? 0 : 1)
         dnc.addObserver(
             self,
@@ -1037,6 +1038,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        OPDUnlockDaemonClient.stopDisplayGuard()
         consoleDisplayObserver = nil
         OPDAudioIdleService.requestRelease()
         lockKeyboard?.stop()
