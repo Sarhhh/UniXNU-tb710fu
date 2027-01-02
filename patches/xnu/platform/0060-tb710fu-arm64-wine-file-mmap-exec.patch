@@ -1,0 +1,142 @@
+--- a/security/mac_file.c
++++ b/security/mac_file.c
+@@ -47,6 +47,9 @@
+ #include <sys/codesign.h>
+ #include <pexpert/pexpert.h>
+ #include <string.h>
++#include <sys/proc_internal.h>
++#include <mach/vm_prot.h>
++#include <sys/mman.h>
+ 
+ extern const char *proc_best_name(proc_t p);
+ extern bool tb710fu_exec_inject_is_target(proc_t p);
+@@ -73,6 +76,66 @@
+ 		return true;
+ 	}
+ 	return false;
++}
++
++static bool
++tb710fu_file_xml_ent_true(const char *xml, size_t xml_len, const char *key)
++{
++	if (xml == NULL || xml_len < 16 || key == NULL) {
++		return false;
++	}
++	size_t klen = strlen(key);
++	const char *end = xml + xml_len;
++	for (const char *p = xml; p + klen + 12 < end; p++) {
++		if (p[0] != '<' || p[1] != 'k' || p[2] != 'e' || p[3] != 'y' || p[4] != '>') {
++			continue;
++		}
++		const char *ks = p + 5;
++		if ((size_t)(end - ks) < klen + 6) {
++			break;
++		}
++		if (memcmp(ks, key, klen) != 0 || memcmp(ks + klen, "</key>", 6) != 0) {
++			continue;
++		}
++		const char *v = ks + klen + 6;
++		while (v < end && (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n')) {
++			v++;
++		}
++		if ((size_t)(end - v) >= 7 && memcmp(v, "<true/>", 7) == 0) {
++			return true;
++		}
++		return false;
++	}
++	return false;
++}
++
++bool
++tb710fu_allow_file_mmap_exec(struct proc *proc)
++{
++	uint32_t skip = 0;
++	if (!PE_parse_boot_argn("no-lc", &skip, sizeof(skip)) || skip == 0 ||
++	    proc == NULL) {
++		return false;
++	}
++	struct cs_blob *blob = csproc_get_blob(proc);
++	if (blob == NULL && proc->p_textvp != NULL) {
++		blob = csvnode_get_blob(proc->p_textvp, proc->p_textoff);
++	}
++	if (blob == NULL) {
++		return false;
++	}
++	void *start = NULL;
++	size_t length = 0;
++	if (csblob_get_entitlements(blob, &start, &length) != 0 ||
++	    start == NULL || length <= sizeof(CS_GenericBlob)) {
++		return false;
++	}
++	const char *xml = (const char *)start + sizeof(CS_GenericBlob);
++	size_t xml_len = length - sizeof(CS_GenericBlob);
++	return tb710fu_file_xml_ent_true(xml, xml_len, "com.apple.developer.cross-architecture-support") ||
++	       tb710fu_file_xml_ent_true(xml, xml_len, "com.apple.developer.cross-architecture-support-unmanaged") ||
++	       tb710fu_file_xml_ent_true(xml, xml_len, "com.apple.security.cs.disable-executable-page-protection") ||
++	       tb710fu_file_xml_ent_true(xml, xml_len, "com.apple.security.cs.allow-unsigned-executable-memory");
+ }
+ 
+ #include <security/mac_internal.h>
+@@ -223,9 +286,17 @@
+ 		panic("file_check_mmap increased max protections");
+ 	}
+ 	if (error != 0) {
+-		if (tb710fu_allow_adhoc_lv(current_proc())) {
++		if (tb710fu_allow_adhoc_lv(current_proc()) ||
++		    ((flags & MAP_PRIVATE) != 0 &&
++		     tb710fu_allow_file_mmap_exec(current_proc()))) {
+ 			return 0;
+ 		}
++	}
++	if ((flags & MAP_PRIVATE) != 0 &&
++	    (*maxprot & VM_PROT_EXECUTE) != 0 &&
++	    (maxp & VM_PROT_EXECUTE) == 0 &&
++	    tb710fu_allow_file_mmap_exec(current_proc())) {
++		maxp |= VM_PROT_EXECUTE;
+ 	}
+ 	*maxprot = maxp;
+ 	return error;
+@@ -235,10 +306,16 @@
+ mac_file_check_mmap_downgrade(struct ucred *cred, struct fileglob *fg,
+     int *prot)
+ {
+-	int result = *prot;
++	int orig = *prot;
++	int result = orig;
+ 
+ 	MAC_PERFORM(file_check_mmap_downgrade, cred, fg, NULL, &result);
+ 
++	if ((orig & VM_PROT_EXECUTE) != 0 &&
++	    (result & VM_PROT_EXECUTE) == 0 &&
++	    tb710fu_allow_file_mmap_exec(current_proc())) {
++		result |= VM_PROT_EXECUTE;
++	}
+ 	*prot = result;
+ }
+ 
+--- a/security/mac_process.c
++++ b/security/mac_process.c
+@@ -73,6 +73,9 @@
+ #include <sys/proc_internal.h>
+ #include <sys/kauth.h>
+ #include <sys/imgact.h>
++#include <mach/vm_prot.h>
++
++extern bool tb710fu_allow_file_mmap_exec(struct proc *proc);
+ #include <sys/reason.h>
+ #include <sys/vnode_internal.h>
+ #include <mach/mach_types.h>
+@@ -555,6 +558,13 @@
+ 
+ 	MAC_CHECK(proc_check_mprotect, current_cached_proc_cred(proc),
+ 	    proc, addr, size, prot);
++
++	if (error != 0 &&
++	    (prot & VM_PROT_EXECUTE) != 0 &&
++	    (prot & VM_PROT_TRUSTED) == 0 &&
++	    tb710fu_allow_file_mmap_exec(proc)) {
++		return 0;
++	}
+ 
+ 	return error;
+ }
